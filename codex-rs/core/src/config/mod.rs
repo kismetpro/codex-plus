@@ -835,6 +835,12 @@ pub struct Config {
     /// Whether environment context includes the current date and timezone.
     pub include_environment_context_time: bool,
 
+    /// Optional provider-local model for summaries, independent of the conversation model.
+    pub compact_model: Option<String>,
+
+    /// Enable one automatic recovery cycle per failed user turn.
+    pub auto_recover_400: bool,
+
     /// Compact prompt override.
     pub compact_prompt: Option<String>,
 
@@ -4689,7 +4695,7 @@ impl Config {
         let compact_prompt = compact_prompt.or(file_compact_prompt);
         let review_model = override_review_model.or(cfg.review_model);
 
-        let check_for_update_on_startup = cfg.check_for_update_on_startup.unwrap_or(true);
+        let check_for_update_on_startup = cfg.check_for_update_on_startup.unwrap_or(false);
         let model_catalog = load_model_catalog(cfg.model_catalog_json.clone())?;
 
         let log_dir = cfg
@@ -4992,6 +4998,10 @@ impl Config {
             base_instructions_provenance,
             personality,
             developer_instructions,
+            compact_model: cfg.compact_model
+                .map(|model| model.trim().to_owned())
+                .filter(|model| !model.is_empty()),
+            auto_recover_400: cfg.auto_recover_400.unwrap_or(true),
             compact_prompt,
             include_permissions_instructions,
             include_apps_instructions,

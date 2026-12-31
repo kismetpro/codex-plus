@@ -8517,6 +8517,10 @@
       "default": null,
       "description": "Machine-local realtime audio device preferences used by realtime voice."
     },
+    "auto_recover_400": {
+      "description": "Recover a failed model HTTP 400 with one compact, fork and continue cycle. Defaults to true.",
+      "type": "boolean"
+    },
     "auto_review": {
       "allOf": [
         {
@@ -8567,6 +8571,10 @@
         }
       ],
       "description": "Code Mode session settings."
+    },
+    "compact_model": {
+      "description": "Model on the current provider for context summaries. Empty uses the upstream selection.",
+      "type": "string"
     },
     "compact_prompt": {
       "description": "Compact prompt used for history compaction.",
@@ -9886,7 +9894,7 @@
           "$ref": "#/definitions/AbsolutePathBuf"
         }
       ],
-      "description": "Directory where Codex stores the SQLite state DB. Defaults to `$CODEX_SQLITE_HOME` when set. Otherwise uses `$CODEX_HOME`."
+      "description": "Directory where Codex stores the SQLite state DB. Defaults to `$CODEX_PLUS_SQLITE_HOME` when set. Otherwise uses `$CODEX_HOME`."
     },
     "suppress_unstable_features_warning": {
       "description": "Suppress warnings about unstable (under development) features.",

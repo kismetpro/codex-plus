@@ -285,6 +285,12 @@ pub struct ConfigToml {
     /// sanctioned by Codex will likely degrade model performance.
     pub model_instructions_file: Option<AbsolutePathBuf>,
 
+    /// Model on the current provider for context summaries. Empty uses the upstream selection.
+    pub compact_model: Option<String>,
+
+    /// Recover a failed model HTTP 400 with one compact, fork and continue cycle. Defaults to true.
+    pub auto_recover_400: Option<bool>,
+
     /// Compact prompt used for history compaction.
     pub compact_prompt: Option<String>,
 
@@ -389,7 +395,7 @@ pub struct ConfigToml {
     pub rollout_trace: Option<RolloutTraceToml>,
 
     /// Directory where Codex stores the SQLite state DB.
-    /// Defaults to `$CODEX_SQLITE_HOME` when set. Otherwise uses `$CODEX_HOME`.
+    /// Defaults to `$CODEX_PLUS_SQLITE_HOME` when set. Otherwise uses `$CODEX_HOME`.
     pub sqlite_home: Option<AbsolutePathBuf>,
 
     /// Directory for log files. Setting this value explicitly also routes the

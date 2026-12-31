@@ -765,6 +765,7 @@ pub(crate) struct ChatWidget {
     provider_error: Option<codex_app_server_protocol::ModelProviderError>,
     /// Covers both queued and executing forks so repeated shortcuts cannot queue another one.
     pub(crate) fork_in_progress: bool,
+    pub(crate) model_recovery: codex_app_server_client::model_recovery::Recovery,
     misalignment_policy_violation: Option<misalignment_policy::MisalignmentViolation>,
     normal_placeholder_text: String,
     side_placeholder_text: String,

@@ -11,6 +11,7 @@ use crate::app_event::ThreadTitleDestination;
 use crate::backend_id::BackendId;
 use crate::backend_id::ThreadKey;
 use crate::chatwidget::ThreadInputStateRestoreMode;
+use codex_app_server_client::model_recovery::Action as RecoveryAction;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadStartedNotification;
 use codex_app_server_protocol::TurnInterruptParams;
@@ -940,7 +941,10 @@ impl App {
                 Ok(true)
             }
             AppCommand::Compact => {
-                app_server.thread_compact_start(thread_id).await?;
+                if let Err(err) = app_server.thread_compact_start(thread_id).await {
+                    self.chat_widget.model_recovery = Default::default();
+                    return Err(err);
+                }
                 Ok(true)
             }
             AppCommand::SetThreadName { name } => {
@@ -2342,6 +2346,39 @@ impl App {
         }
     }
 
+    fn handle_model_recovery(&mut self, thread_id: ThreadId, action: RecoveryAction) {
+        if self.chat_widget.is_user_turn_pending_or_running()
+            || self.chat_widget.has_queued_follow_up_messages()
+            || self.chat_widget.has_misalignment_policy_violation()
+            || self.chat_widget.fork_in_progress
+        {
+            self.chat_widget.model_recovery = Default::default();
+            return;
+        }
+        match action {
+            RecoveryAction::Compact => {
+                self.chat_widget.add_info_message(
+                    "Model returned HTTP 400. Compacting before forking in this workspace.".into(),
+                    None,
+                );
+                self.chat_widget
+                    .dispatch_command(crate::slash_command::SlashCommand::Compact);
+            }
+            RecoveryAction::Fork { compact_turn } => {
+                self.chat_widget
+                    .event_sender()
+                    .send(AppEvent::ForkAfterModelError {
+                        thread_id,
+                        compact_turn,
+                    });
+            }
+            RecoveryAction::Stopped => self.chat_widget.add_info_message(
+                "Compaction did not finish. Staying in the original session.".into(),
+                None,
+            ),
+        }
+    }
+
     pub(super) fn handle_thread_event_now(&mut self, event: ThreadBufferedEvent) {
         // Replay has its own handler; suppress repeated notifications for the current turn.
         if crate::terminal_size_telemetry::enabled(&self.config)
@@ -2376,8 +2413,28 @@ impl App {
                     .threads
                     .turn_tips
                     .observe(&notification, Instant::now());
+                // Only the live, focused root may initiate recovery. Snapshot
+                // replay and notifications for parked agents take other paths.
+                let recovery = self.active_thread_id().and_then(|id| {
+                    if !self.config.auto_recover_400
+                        || self.config.ephemeral
+                        || self.root_thread_id() != Some(id)
+                        || self.chat_widget.thread_id() != Some(id)
+                        || self.chat_widget.is_external_writer_view()
+                        || self.thread_unavailable(id)
+                    {
+                        return None;
+                    }
+                    self.chat_widget
+                        .model_recovery
+                        .observe(&id.to_string(), &notification)
+                        .map(|action| (id, action))
+                });
                 self.chat_widget
                     .handle_server_notification(*notification, /*replay_kind*/ None);
+                if let Some((id, action)) = recovery {
+                    self.handle_model_recovery(id, action);
+                }
                 // History cells queued by completion must be applied before anchoring its tip.
                 if let Some(event) = tip_ready {
                     self.app_event_tx.send(event);

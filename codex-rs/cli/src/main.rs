@@ -492,7 +492,7 @@ type HostSandboxArgs = UnsupportedSandboxArgs;
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[derive(Debug, Parser)]
 struct UnsupportedSandboxArgs {
-    /// Layer $CODEX_HOME/<name>.config.toml on top of the base user config.
+    /// Layer $CODEX_PLUS_HOME/<name>.config.toml on top of the base user config.
     #[arg(long = "profile", short = 'p')]
     pub config_profile: Option<ProfileV2Name>,
 
@@ -886,7 +886,7 @@ async fn run_update_command(root_config_overrides: &CliConfigOverrides) -> anyho
     {
         let _ = root_config_overrides;
         anyhow::bail!(
-            "`codex update` is not available in debug builds. Install a release build of Codex to use this command."
+            "Install Codex Plus updates from https://github.com/kismetpro/codex-plus/actions/workflows/codex-plus.yml"
         );
     }
 
@@ -894,7 +894,7 @@ async fn run_update_command(root_config_overrides: &CliConfigOverrides) -> anyho
     {
         let Some(action) = codex_tui::get_update_action() else {
             anyhow::bail!(
-                "Could not detect the Codex installation method. Please update manually: https://developers.openai.com/codex/cli/"
+                "Install Codex Plus updates from https://github.com/kismetpro/codex-plus/actions/workflows/codex-plus.yml"
             );
         };
         update_cli_and_daemon(action, root_config_overrides).await

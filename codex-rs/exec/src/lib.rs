@@ -29,6 +29,9 @@ use codex_app_server_client::ExecServerRuntimeOptions;
 use codex_app_server_client::InProcessAppServerClient;
 use codex_app_server_client::InProcessClientStartArgs;
 use codex_app_server_client::TypedRequestError;
+use codex_app_server_client::model_recovery::Action as RecoveryAction;
+use codex_app_server_client::model_recovery::Recovery;
+use codex_app_server_client::model_recovery::model_bad_request;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigWarningNotification;
 use codex_app_server_protocol::GetAuthStatusParams;
@@ -44,6 +47,8 @@ use codex_app_server_protocol::ReviewTarget as ApiReviewTarget;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::Thread as AppServerThread;
+use codex_app_server_protocol::ThreadCompactStartParams;
+use codex_app_server_protocol::ThreadCompactStartResponse;
 use codex_app_server_protocol::ThreadForkParams;
 use codex_app_server_protocol::ThreadForkResponse;
 use codex_app_server_protocol::ThreadGoalStatus;
@@ -1454,6 +1459,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         let _ = interrupt_output.send(event_processor::WriteStatus::Interrupted);
     });
 
+    let mut recovery = None;
     let mut follow_goals = false;
     let (task_id, pending_review) = match initial_operation {
         InitialOperation::ForkOnly => {
@@ -1490,6 +1496,33 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 }
                 None => None,
             };
+            if config.auto_recover_400 && !config.ephemeral {
+                // Preserve the effective session, including the cwd on resume.
+                recovery = Some(Box::new(ExecRecovery {
+                    state: Recovery::Idle,
+                    fork: ThreadForkParams {
+                        thread_id: primary_thread_id_for_span.clone(),
+                        cwd: Some(session_configured.cwd.to_string_lossy().into_owned()),
+                        model: Some(session_configured.model.clone()),
+                        model_provider: Some(session_configured.model_provider_id.clone()),
+                        thread_source: Some(thread_source.clone()),
+                        config: thread_config_overrides_from_config(&config),
+                        exclude_turns: true,
+                        defer_goal_continuation: true,
+                        ..Default::default()
+                    },
+                    next: TurnStartParams {
+                        turn_trigger: Some("exec".into()),
+                        input: vec![codex_app_server_protocol::UserInput::Text {
+                            text: "continue".into(),
+                            text_elements: Vec::new(),
+                        }],
+                        output_schema: output_schema.clone(),
+                        cyber_access_program,
+                        ..Default::default()
+                    },
+                }));
+            }
             let response: TurnStartResponse = send_request_with_response(
                 &client,
                 ClientRequest::TurnStart {
@@ -1583,6 +1616,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             pending_review,
             ephemeral: config.ephemeral,
             history_mode,
+            recovery,
         },
         event_processor,
         bound_output,
@@ -1591,7 +1625,14 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     .await
 }
 
+struct ExecRecovery {
+    state: Recovery,
+    fork: ThreadForkParams,
+    next: TurnStartParams,
+}
+
 struct ExecTurn {
+    recovery: Option<Box<ExecRecovery>>,
     thread_id: String,
     turn_id: String,
     follow_goals: bool,
@@ -1645,9 +1686,10 @@ async fn finish_turn(
         follow_goals,
         mut pending_review,
         ephemeral: thread_ephemeral,
-        history_mode,
+        mut history_mode,
+        mut recovery,
     } = turn;
-    let root_turn_id = task_id.clone();
+    let mut root_turn_id = task_id.clone();
     let mut goal = GoalUpdates::default();
     // The server can decline an automatic turn without changing the active goal.
     let mut goal_turn_deadline = None;
@@ -1656,7 +1698,7 @@ async fn finish_turn(
     let mut error_seen = false;
     let mut cloud_turn_started = matches!(client, AppServerClient::Cloud(_)).then_some(false);
     let mut interrupt_channel_open = true;
-    let primary_thread_id_for_requests = thread_id;
+    let mut primary_thread_id_for_requests = thread_id;
     loop {
         let server_event = tokio::select! {
             maybe_interrupt = interrupt_rx.recv(), if interrupt_channel_open => {
@@ -1664,6 +1706,7 @@ async fn finish_turn(
                     interrupt_channel_open = false;
                     continue;
                 }
+                recovery = None;
                 // A turn can complete before the interrupt reaches the server.
                 error_seen |= follow_goals;
                 if let Err(err) = send_request_with_response::<TurnInterruptResponse>(
@@ -1745,6 +1788,100 @@ async fn finish_turn(
                         break;
                     }
                     continue;
+                }
+                if let Some(plan) = &mut recovery {
+                    if let ServerNotification::TurnStarted(n) = &notification
+                        && n.thread_id == primary_thread_id_for_requests
+                        && matches!(plan.state, Recovery::AwaitingCompact)
+                    {
+                        task_id.clone_from(&n.turn.id);
+                    }
+                    if should_process_notification(
+                        &notification,
+                        &primary_thread_id_for_requests,
+                        &task_id,
+                        None,
+                    ) {
+                        if let ServerNotification::Error(n) = &notification
+                            && !n.will_retry
+                            && model_bad_request(&n.error)
+                            && !plan.state.compacting()
+                        {
+                            // Wait for the authoritative turn completion before acting.
+                            continue;
+                        }
+                        match plan
+                            .state
+                            .observe(&primary_thread_id_for_requests, &notification)
+                        {
+                            Some(RecoveryAction::Compact) if !error_seen => {
+                                event_processor.process_warning(
+                                    "Model returned HTTP 400. Compacting before forking in this workspace.".into(),
+                                );
+                                let _: ThreadCompactStartResponse = send_request_with_response(
+                                    &client,
+                                    ClientRequest::ThreadCompactStart {
+                                        request_id: request_ids.next(),
+                                        params: ThreadCompactStartParams {
+                                            thread_id: primary_thread_id_for_requests.clone(),
+                                        },
+                                    },
+                                    "thread/compact/start",
+                                )
+                                .await
+                                .map_err(anyhow::Error::msg)?;
+                                continue;
+                            }
+                            Some(RecoveryAction::Fork { .. }) if !error_seen => {
+                                let Some(mut plan) = recovery.take() else {
+                                    unreachable!()
+                                };
+                                let fork: ThreadForkResponse = send_request_with_response(
+                                    &client,
+                                    ClientRequest::ThreadFork {
+                                        request_id: request_ids.next(),
+                                        params: plan.fork,
+                                    },
+                                    "thread/fork",
+                                )
+                                .await
+                                .map_err(anyhow::Error::msg)?;
+                                primary_thread_id_for_requests = fork.thread.id;
+                                history_mode = fork.thread.history_mode;
+                                event_processor
+                                    .print_thread_started(&primary_thread_id_for_requests);
+                                plan.next
+                                    .thread_id
+                                    .clone_from(&primary_thread_id_for_requests);
+                                let next: TurnStartResponse = send_request_with_response(
+                                    &client,
+                                    ClientRequest::TurnStart {
+                                        request_id: request_ids.next(),
+                                        params: plan.next,
+                                    },
+                                    "turn/start",
+                                )
+                                .await
+                                .map_err(anyhow::Error::msg)?;
+                                task_id = next.turn.id;
+                                root_turn_id.clone_from(&task_id);
+                                goal = GoalUpdates::default();
+                                continue;
+                            }
+                            Some(RecoveryAction::Stopped) => {
+                                error_seen = true;
+                                event_processor.process_warning(
+                                    "Compaction did not finish. No fork was created.".into(),
+                                );
+                            }
+                            _ => {}
+                        }
+                        if plan.state.compacting()
+                            && !matches!(notification, ServerNotification::Error(_))
+                        {
+                            continue;
+                        }
+                    }
                 }
                 if let ServerNotification::Error(payload) = &notification {
                     if payload.thread_id == primary_thread_id_for_requests

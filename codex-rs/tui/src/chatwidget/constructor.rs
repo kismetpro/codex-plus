@@ -340,6 +340,7 @@ impl ChatWidget {
             confirmed_permissions: None,
             provider_error: None,
             fork_in_progress: false,
+            model_recovery: Default::default(),
             misalignment_policy_violation: None,
             normal_placeholder_text: placeholder,
             side_placeholder_text: side_placeholder,

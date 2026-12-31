@@ -1,0 +1,6 @@
+# Codex Plus only. Set this to a model ID available on your current provider.
+# compact_model = "gpt-5-mini"
+
+# One automatic compact → fork in this workspace → continue per failed turn.
+auto_recover_400 = true
+check_for_update_on_startup = false

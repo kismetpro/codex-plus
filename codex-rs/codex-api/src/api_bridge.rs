@@ -55,7 +55,16 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
         | ApiError::BioPolicy { .. }
         | ApiError::MisalignmentPolicyViolation { .. } => None,
     };
-    let error = map_api_error_details(err);
+    let provider_status = match &err {
+        ApiError::Transport(TransportError::Http { status, .. }) | ApiError::Api { status, .. } => {
+            Some(*status)
+        }
+        _ => None,
+    };
+    let mut error = map_api_error_details(err);
+    if let Some(status) = provider_status {
+        error = error.with_provider_status(status);
+    }
     match retry_after {
         Some(retry_after) => error.with_retry_after(retry_after),
         None => error,

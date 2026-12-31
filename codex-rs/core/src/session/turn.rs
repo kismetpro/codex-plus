@@ -320,7 +320,7 @@ pub(crate) async fn run_turn(
             .await;
         // Publish the failure only after prompt hooks finish, so clients cannot react to
         // an error by steering follow-up input into a turn still preserving its prompt.
-        let message_prefix = match turn_context.provider.capabilities().remote_compaction {
+        let message_prefix = match crate::compact::compaction_support(&turn_context) {
             RemoteCompactionSupport::V2 => Some("Error running remote compact task".to_string()),
             RemoteCompactionSupport::Unsupported => None,
         };
@@ -1115,7 +1115,13 @@ pub(crate) async fn run_turn(
                 ) =>
             {
                 sess.track_turn_codex_error(turn_context.as_ref(), &codex_error);
-                let error = CodexErrorInfo::BadRequest;
+                let error = if codex_error.is_model_bad_request() {
+                    CodexErrorInfo::ResponseStreamConnectionFailed {
+                        http_status_code: Some(400),
+                    }
+                } else {
+                    CodexErrorInfo::BadRequest
+                };
                 sess.emit_turn_error_lifecycle(
                     turn_context.as_ref(),
                     error.clone(),
@@ -1155,6 +1161,14 @@ pub(crate) async fn run_turn(
                     .await;
                 sess.track_turn_codex_error(turn_context.as_ref(), &e);
                 let mut error_event = terminal_error_event(&e, /*message_prefix*/ None);
+                // Only mark failures of model sampling. Compaction failures and
+                // errors from local commands must never start a recovery cycle.
+                if e.is_model_bad_request() {
+                    error_event.codex_error_info =
+                        Some(CodexErrorInfo::ResponseStreamConnectionFailed {
+                            http_status_code: Some(400),
+                        });
+                }
                 if crate::compact_audio::combined_limit(e.details()) {
                     error_event.message.push_str(
                         " Please shorten the recordings or send fewer recordings together.",
@@ -1919,7 +1933,7 @@ async fn run_auto_compact(
         return Ok(true);
     }
 
-    match turn_context.provider.capabilities().remote_compaction {
+    match crate::compact::compaction_support(turn_context) {
         RemoteCompactionSupport::V2 => {
             let has_candidate = candidate.is_some();
             if !has_candidate {

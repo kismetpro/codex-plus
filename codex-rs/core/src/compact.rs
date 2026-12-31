@@ -124,6 +124,19 @@ fn assemble_compaction_history(
         .collect()
 }
 
+/// Provider-native checkpoints can be bound to one model. Use the upstream
+/// Responses summarizer for an explicit override, including on V2 providers.
+/// This also prevents adopting a speculative summary made with another model.
+pub(crate) fn compaction_support(
+    turn: &TurnContext,
+) -> codex_model_provider::RemoteCompactionSupport {
+    if turn.config.compact_model.is_some() {
+        codex_model_provider::RemoteCompactionSupport::Unsupported
+    } else {
+        turn.provider.capabilities().remote_compaction
+    }
+}
+
 pub(crate) async fn run_inline_auto_compact_task(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
@@ -175,6 +188,20 @@ async fn run_compact_task_inner(
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
 ) -> CodexResult<bool> {
+    // A summary is portable text. Prepare the compactor independently so the
+    // next window, tools and persisted session settings keep the caller's model.
+    let step_context = if let Some(model) = &step_context.turn.config.compact_model
+        && model != &step_context.turn.model_info().slug
+    {
+        let compactor = step_context
+            .turn
+            .with_model(model.clone(), &sess.services.models_manager)
+            .await;
+        sess.capture_speculative_step_context(Arc::new(compactor), &step_context.turn_cancellation)
+            .await?
+    } else {
+        step_context
+    };
     let turn_context = Arc::clone(&step_context.turn);
     let trigger = compaction_metadata.trigger();
     let reason = compaction_metadata.reason();

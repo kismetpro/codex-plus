@@ -82,6 +82,24 @@ impl App {
         app_server: &mut AppServerSession,
         event: AppEvent,
     ) -> Result<AppRunControl> {
+        let auto_continue = matches!(event, AppEvent::ForkAfterModelError { .. });
+        let event = if let AppEvent::ForkAfterModelError { thread_id, compact_turn } = event {
+            if self.active_thread_id() != Some(thread_id)
+                || self.root_thread_id() != Some(thread_id)
+                || self.chat_widget.thread_id() != Some(thread_id)
+                || self.chat_widget.last_turn_id() != Some(compact_turn.as_str())
+                || self.chat_widget.is_user_turn_pending_or_running()
+                || self.chat_widget.has_queued_follow_up_messages()
+                || self.chat_widget.fork_in_progress
+                || self.chat_widget.is_external_writer_view()
+                || self.thread_unavailable(thread_id)
+            {
+                return Ok(AppRunControl::Continue);
+            }
+            AppEvent::ForkCurrentSession { name: None }
+        } else {
+            event
+        };
         let from_agents_overview = matches!(event, AppEvent::ForkAgentsOverviewThreadReady { .. });
         let event = if let AppEvent::ForkAgentsOverviewThreadReady { thread_id } = event {
             if self.current_displayed_thread_id() != Some(thread_id)
@@ -996,7 +1014,11 @@ impl App {
                         thread_id,
                         /*last_turn_id*/ None,
                         /*before_turn_id*/ None,
-                        ForkGoalContinuation::StartIfIdle,
+                        if auto_continue {
+                            ForkGoalContinuation::DeferUntilNextTurn
+                        } else {
+                            ForkGoalContinuation::StartIfIdle
+                        },
                         selected_profile.as_ref(),
                     ).await;
                     match self.accept_primary_session(app_server, fork).await {
@@ -1026,13 +1048,17 @@ impl App {
                                     tui,
                                     forked,
                                     ThreadAttachPresentation::SessionLineage,
-                                    /*initial_user_message*/ None,
+                                    auto_continue.then(|| "continue".into()),
                                 )
                                 .await
                             {
                                 Ok(()) => {
                                     if selected_profile.is_some() {
                                         self.adopt_inherited_server_selection();
+                                    }
+                                    if auto_continue {
+                                        self.chat_widget.model_recovery =
+                                            codex_app_server_client::model_recovery::Recovery::AwaitingContinue;
                                     }
                                     // Keep local input without replacing the fork's running state.
                                     self.chat_widget.restore_reconnected_input(retained_input, &[]);
@@ -1044,7 +1070,11 @@ impl App {
                                         self.chat_widget.add_error_message(err);
                                     }
                                     self.chat_widget.add_info_message(
-                                        "Fork created. You can continue here.".to_string(),
+                                        if auto_continue {
+                                            "Fork created in this workspace. Sending continue.".to_string()
+                                        } else {
+                                            "Fork created. You can continue here.".to_string()
+                                        },
                                         /*hint*/ None,
                                     );
                                 }
@@ -3867,7 +3897,8 @@ impl App {
                 }
                 return control;
             }
-            AppEvent::ForkAgentsOverviewThreadReady { .. } => unreachable!("normalized above"),
+            AppEvent::ForkAfterModelError { .. }
+            | AppEvent::ForkAgentsOverviewThreadReady { .. } => unreachable!("normalized above"),
             AppEvent::NewAgentsOverviewWorktree { cwd, .. } => {
                 Box::pin(self.new_agents_overview_worktree(tui, app_server, cwd)).await;
             }

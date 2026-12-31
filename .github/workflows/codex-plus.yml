@@ -55,6 +55,8 @@ jobs:
           cargo build --locked --profile "$PROFILE" -p codex-cli --bin codex
           mkdir -p ../dist
           install -m755 "target/$PROFILE/codex" ../dist/codex-plus
+      - name: Test compaction and recovery on loopback
+        run: python3 scripts/codex-plus/smoke.py dist/codex-plus
       - name: Check executable
         run: |
           dist/codex-plus --version | grep codex-plus

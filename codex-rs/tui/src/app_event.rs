@@ -937,6 +937,12 @@ pub(crate) enum AppEvent {
     /// Permanently delete the current active main thread and return to the command center.
     DeleteCurrentThread,
 
+    /// Complete recovery only if the same compacted turn still owns the display.
+    ForkAfterModelError {
+        thread_id: ThreadId,
+        compact_turn: String,
+    },
+
     /// Fork the current session into a new thread, optionally assigning it a name.
     ForkCurrentSession {
         name: Option<String>,

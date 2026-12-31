@@ -29,6 +29,7 @@ pub use codex_cloud_client::SavedEnvironment;
 mod path;
 use codex_app_server_remote_client as remote;
 use codex_app_server_remote_client::event_queue;
+pub mod model_recovery;
 mod remote_addr;
 pub use cloud::CLOUD_RECOVERY_NETWORK_BLOCKED;
 pub use cloud::CloudClient;
