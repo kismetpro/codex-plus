@@ -18,6 +18,9 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use ts_rs::TS;
 
+/// Marks only the automatic "continue" sent after a session-limit fork.
+pub const SESSION_LIMIT_CONTINUATION: &str = "session_limit_continuation";
+
 /// Result of stopping an unfinished root turn so another worker can recover it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SuspendTurnOutcome {

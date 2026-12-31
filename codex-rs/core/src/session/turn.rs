@@ -219,6 +219,10 @@ async fn preserve_initial_input_during<T>(
     Ok(result)
 }
 
+/// Turn-scoped evidence of a completed model step. Summaries and partial streams
+/// never set this, even when they emit usage or tool notifications.
+struct CompletedModelStep;
+
 /// Takes initial turn input and runs a loop where, at each sampling request,
 /// the model replies with either:
 ///
@@ -1158,8 +1162,19 @@ pub(crate) async fn run_turn(
                 let mut error_event = terminal_error_event(&e, /*message_prefix*/ None);
                 // Only mark failures of model sampling. Compaction failures and
                 // errors from local commands must never start a recovery cycle.
+                // A fork rejected on its first request would repeat forever. After
+                // a successful step, the same automatic turn can recover again.
                 if turn_context.config.auto_recover_400
                     && e.subreason() == Some(CodexErrorSubreason::SessionTurnLimit)
+                    && (turn_context
+                        .turn_metadata_state
+                        .current_turn_trigger()
+                        .as_deref()
+                        != Some(codex_protocol::turn_input::SESSION_LIMIT_CONTINUATION)
+                        || turn_context
+                            .extension_data
+                            .get::<CompletedModelStep>()
+                            .is_some())
                 {
                     error_event.codex_error_info =
                         Some(CodexErrorInfo::ResponseStreamConnectionFailed {
@@ -4003,6 +4018,9 @@ async fn try_run_sampling_request(
                         Err(error) => break Err(error.into()),
                     };
                     continue;
+                }
+                if !interrupted {
+                    turn_store.get_or_init(|| CompletedModelStep);
                 }
                 if let Some(false) = end_turn {
                     needs_follow_up = true;

@@ -1506,7 +1506,6 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 recovery = Some(Box::new(ExecRecovery {
                     state: Recovery::Idle,
                     fork: ThreadForkParams {
-                        thread_id: primary_thread_id_for_span.clone(),
                         cwd: Some(session_configured.cwd.to_string_lossy().into_owned()),
                         model: Some(session_configured.model.clone()),
                         model_provider: Some(session_configured.model_provider_id.clone()),
@@ -1517,7 +1516,9 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                         ..Default::default()
                     },
                     next: TurnStartParams {
-                        turn_trigger: Some("exec".into()),
+                        turn_trigger: Some(
+                            codex_protocol::turn_input::SESSION_LIMIT_CONTINUATION.into(),
+                        ),
                         input: vec![codex_app_server_protocol::UserInput::Text {
                             text: "continue".into(),
                             text_elements: Vec::new(),
@@ -1838,31 +1839,42 @@ async fn finish_turn(
                                 continue;
                             }
                             Some(RecoveryAction::Fork { .. }) if !error_seen => {
-                                let Some(mut plan) = recovery.take() else {
-                                    unreachable!()
-                                };
+                                // Keep the plan for subsequent limits. Always fork the thread
+                                // whose summary was just installed, never an earlier ancestor.
                                 let fork: ThreadForkResponse = send_request_with_response(
                                     &client,
                                     ClientRequest::ThreadFork {
                                         request_id: request_ids.next(),
-                                        params: plan.fork,
+                                        params: ThreadForkParams {
+                                            thread_id: primary_thread_id_for_requests.clone(),
+                                            ..plan.fork.clone()
+                                        },
                                     },
                                     "thread/fork",
                                 )
                                 .await
                                 .map_err(anyhow::Error::msg)?;
+                                if let Err(err) = request_shutdown(
+                                    &client,
+                                    &mut request_ids,
+                                    &primary_thread_id_for_requests,
+                                )
+                                .await
+                                {
+                                    warn!("thread/unsubscribe failed after recovery fork: {err}");
+                                }
                                 primary_thread_id_for_requests = fork.thread.id;
                                 history_mode = fork.thread.history_mode;
                                 event_processor
                                     .print_thread_started(&primary_thread_id_for_requests);
-                                plan.next
-                                    .thread_id
-                                    .clone_from(&primary_thread_id_for_requests);
                                 let next: TurnStartResponse = send_request_with_response(
                                     &client,
                                     ClientRequest::TurnStart {
                                         request_id: request_ids.next(),
-                                        params: plan.next,
+                                        params: TurnStartParams {
+                                            thread_id: primary_thread_id_for_requests.clone(),
+                                            ..plan.next.clone()
+                                        },
                                     },
                                     "turn/start",
                                 )

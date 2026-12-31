@@ -1042,13 +1042,18 @@ impl App {
                             } else {
                                 None
                             };
-                            self.retain_thread_subscriptions();
+                            let destination = app_server.backend_id().thread(forked.session.thread_id);
+                            if auto_continue {
+                                self.detach_idle_threads_for_navigation(app_server, destination).await;
+                            } else {
+                                self.retain_thread_subscriptions();
+                            }
                             match self
                                 .replace_chat_widget_with_app_server_thread(
                                     tui,
                                     forked,
                                     ThreadAttachPresentation::SessionLineage,
-                                    auto_continue.then(|| "continue".into()),
+                                    /*initial_user_message*/ None,
                                 )
                                 .await
                             {
@@ -1057,8 +1062,12 @@ impl App {
                                         self.adopt_inherited_server_selection();
                                     }
                                     if auto_continue {
+                                        // Attaching can submit an initial prompt synchronously.
+                                        // Mark this fork before scheduling its automatic turn.
                                         self.chat_widget.model_recovery =
                                             codex_app_server_client::model_recovery::Recovery::AwaitingContinue;
+                                        self.chat_widget.initial_user_message = Some("continue".into());
+                                        self.chat_widget.submit_initial_user_message_if_pending();
                                     }
                                     // Keep local input without replacing the fork's running state.
                                     self.chat_widget.restore_reconnected_input(retained_input, &[]);

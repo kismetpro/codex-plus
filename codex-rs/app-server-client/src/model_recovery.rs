@@ -16,8 +16,8 @@ pub enum Recovery {
         turn: String,
         installed: bool,
     },
+    /// Tag the fork's startup prompt so Core can reject a no-progress loop.
     AwaitingContinue,
-    Continuing(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -55,10 +55,7 @@ impl Recovery {
                         turn: id.clone(),
                         installed: false,
                     },
-                    Self::AwaitingContinue => Self::Continuing(id.clone()),
-                    Self::Compacting { turn, .. } | Self::Continuing(turn) if turn == id => {
-                        return None;
-                    }
+                    Self::Compacting { turn, .. } if turn == id => return None,
                     _ => Self::Sampling(id.clone()),
                 };
             }
@@ -94,9 +91,6 @@ impl Recovery {
                         } else {
                             Action::Stopped
                         });
-                    }
-                    Self::Continuing(turn) if *turn == done.id => {
-                        *self = Self::Idle;
                     }
                     _ => {}
                 }

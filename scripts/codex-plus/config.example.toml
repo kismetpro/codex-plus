@@ -2,6 +2,6 @@
 # compact_model = "gpt-5-mini"
 
 # Only for HTTP 400 reporting the 100-turn session limit.
-# Compact → fork in this workspace → continue, once per failed turn.
+# Compact → fork in this workspace → continue, again after each successful model step.
 auto_recover_400 = true
 check_for_update_on_startup = false

@@ -23,6 +23,10 @@ LIMIT_MESSAGE = (
 )
 
 
+class Progress(str):
+    """A successful model response that asks for another step in the same turn."""
+
+
 class Responses(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -60,6 +64,9 @@ class Responses(BaseHTTPRequestHandler):
                 {"type": "response.output_item.done", "item": item},
                 {"type": "response.completed", "response": {"id": rid, "usage": usage}},
             ]
+            if isinstance(result, Progress):
+                item["phase"] = "commentary"
+                events[-1]["response"]["end_turn"] = False
             body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
                            for event in events)
         data = body.encode()
@@ -139,10 +146,10 @@ stream_max_retries = 0
         self.assertIn(SUMMARY, json.dumps(inputs))
         self.assertEqual(inputs[-1]["content"][-1]["text"], "continue")
 
-    def check_workspace(self):
+    def check_workspace(self, expected_threads=2):
         with closing(sqlite3.connect(next(self.plus.glob("state_*.sqlite")))) as db:
             rows = db.execute("select id, cwd from threads where archived = 0").fetchall()
-        self.assertEqual(len(rows), 2, rows)
+        self.assertEqual(len(rows), expected_threads, rows)
         self.assertEqual({cwd for _, cwd in rows}, {str(self.project)})
 
     def tmux(self, *args):
@@ -190,7 +197,45 @@ stream_max_retries = 0
         self.check_workspace()
         self.assertFalse((self.plus / "app-server-daemon").exists())
 
-    def test_mid_session_recovery_stops_after_one_attempt(self):
+    def repeated_limits(self, interactive):
+        # There is no user input after the initial prompt. Every fork must use
+        # its immediate parent's summary, then submit exactly one "continue".
+        self.configure([400, "summary-first", Progress("step-one"),
+                        400, "summary-second", Progress("step-two"),
+                        400, "summary-third", ANSWER])
+        if interactive:
+            self.start_tui()
+            self.wait_screen(ANSWER)
+        else:
+            self.run_exec(True)
+            self.assertEqual(len(set(self.ids)), 4, self.log)
+            self.assertIn(ANSWER, self.log)
+        self.assertEqual(self.models(), [MAIN, COMPACTOR, MAIN] * 3, self.log)
+        for idx, summary in enumerate(["summary-first", "summary-second", "summary-third"]):
+            inputs = self.server.requests[3 * idx + 2]["input"]
+            self.assertIn(summary, json.dumps(inputs))
+            self.assertEqual(inputs[-1]["content"][-1]["text"], "continue")
+        self.check_workspace(4)
+
+    def test_repeated_exec_recovery(self):
+        self.repeated_limits(interactive=False)
+
+    def test_repeated_interactive_recovery(self):
+        self.repeated_limits(interactive=True)
+
+    def test_tool_step_then_recovery_then_immediate_rejection(self):
+        call = {"type": "custom_tool_call", "name": "exec", "call_id": "progress-probe",
+                "input": 'text("progress-" + (63 * 71))'}
+        self.configure([400, SUMMARY, call, 400, "summary-next", 400])
+        self.run_exec(False, "--model", "gpt-6.3-astra")
+        self.assertEqual(self.models(), ["gpt-6.3-astra", COMPACTOR, "gpt-6.3-astra"] * 2, self.log)
+        self.assertIn("progress-4473", json.dumps(self.server.requests[3]["input"]))
+        self.assertIn("summary-next", json.dumps(self.server.requests[5]["input"]))
+        self.assertEqual(len(set(self.ids)), 3, self.log)
+        self.assertIn("turn.failed", self.log)
+        self.check_workspace(3)
+
+    def test_mid_session_recovery_stops_on_immediate_rejection(self):
         self.server.error_message = "Simulated provider rejection {seq}. 当前会话已达100轮上限。"
         self.configure(["first-reply", 400, SUMMARY, 400, "after-manual"])
         self.start_tui()

@@ -573,6 +573,13 @@ impl ChatWidget {
         let op = AppCommand::user_turn(
             if source == UserMessageSource::SafetyRecourse {
                 "safety_recourse_follow_up"
+            } else if source == UserMessageSource::StartupPrompt
+                && matches!(
+                    self.model_recovery,
+                    codex_app_server_client::model_recovery::Recovery::AwaitingContinue
+                )
+            {
+                codex_protocol::turn_input::SESSION_LIMIT_CONTINUATION
             } else {
                 "user"
             },

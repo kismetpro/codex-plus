@@ -288,7 +288,7 @@ pub struct ConfigToml {
     /// Model on the current provider for context summaries. Empty uses the upstream selection.
     pub compact_model: Option<String>,
 
-    /// Recover a model HTTP 400 reporting the 100-turn session limit with one compact, fork and continue cycle. Defaults to true.
+    /// Compact, fork and continue on an HTTP 400 reporting the 100-turn session limit. A continuation must complete a model request before recovering again. Defaults to true.
     pub auto_recover_400: Option<bool>,
 
     /// Compact prompt used for history compaction.
