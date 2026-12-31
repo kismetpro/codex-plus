@@ -168,10 +168,10 @@ stream_max_retries = 0
             time.sleep(0.25)
         self.fail(f"Missing {expected!r}, requests {self.models()}\n{self.log}")
 
-    def start_tui(self):
+    def start_tui(self, *flags):
         self.addCleanup(self.tmux, "kill-server")
         self.tmux("new-session", "-d", "-x", "128", "-y", "36",
-                  str(CLI), "--no-alt-screen", "probe")
+                  str(CLI), "--no-alt-screen", *flags, "probe")
 
     def submit(self, message):
         # A burst of keystrokes followed immediately by Enter is treated as a paste.
@@ -284,17 +284,20 @@ stream_max_retries = 0
                     "input": 'text("counter-reset-proof")'} if tool else Progress("reset-proof")
         self.configure([400] + [SUMMARY, 400] * 9
                        + [SUMMARY, progress, 400] + [SUMMARY, 400] * 9 + [SUMMARY, ANSWER])
+        flags = ["--model", "gpt-6.3-astra"] if tool else []
         if interactive:
-            self.start_tui()
+            self.start_tui(*flags)
             self.wait_screen(ANSWER)
         else:
-            self.run_exec(True, *(["--model", "gpt-6.3-astra"] if tool else []))
+            self.run_exec(True, *flags)
             self.assertEqual(len(set(self.ids)), 21, self.log)
         main = "gpt-6.3-astra" if tool else MAIN
         self.assertEqual(self.models(), [main] + [COMPACTOR, main] * 10
                          + [main] + [COMPACTOR, main] * 10, self.log)
         self.assertNotIn("Automatic recovery stopped after 10", self.log)
         self.assertFalse(self.server.replies)
+        if tool:
+            self.assertIn("counter-reset-proof", json.dumps(self.server.requests[21]["input"]))
         self.check_workspace(21)
 
     def test_exec_progress_resets_failure_limit(self):
@@ -305,6 +308,9 @@ stream_max_retries = 0
 
     def test_tool_progress_resets_failure_limit(self):
         self.progress_resets_failure_limit(interactive=False, tool=True)
+
+    def test_interactive_tool_progress_resets_failure_limit(self):
+        self.progress_resets_failure_limit(interactive=True, tool=True)
 
     def test_manual_compact(self):
         self.configure(["first-reply", SUMMARY, ANSWER])

@@ -378,6 +378,15 @@ async fn start_listener(
                 raw_events_enabled,
             } => (true, *connection_ids, *raw_events_enabled),
         };
+        // Code Mode exec has no typed item. Local recovery needs its original
+        // model call on every fork and resume to recognize model progress.
+        let raw_events_enabled = raw_events_enabled
+            || (config.auto_recover_400
+                && !config.ephemeral
+                && matches!(
+                    config_snapshot.session_source,
+                    SessionSource::Cli | SessionSource::Exec
+                ));
         // Child creation notifications run concurrently. Core already knows the ancestry
         // even when a nested parent's listener has not been installed yet.
         let mut ancestors = Vec::new();
