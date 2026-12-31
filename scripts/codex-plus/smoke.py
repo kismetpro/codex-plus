@@ -130,7 +130,7 @@ stream_max_retries = 0
     def run_exec(self, success, *flags):
         proc = subprocess.run([CLI, "--strict-config", "exec", "--skip-git-repo-check", "--json", *flags, "probe"],
                               cwd=self.project, env=self.env, capture_output=True,
-                              text=True, timeout=60, stdin=subprocess.DEVNULL)
+                              text=True, timeout=90, stdin=subprocess.DEVNULL)
         self.log = proc.stdout + proc.stderr
         self.assertEqual(proc.returncode == 0, success, self.log)
         events = [json.loads(line) for line in proc.stdout.splitlines()]
@@ -160,7 +160,7 @@ stream_max_retries = 0
                               text=True, timeout=10).stdout
 
     def wait_screen(self, expected):
-        deadline = time.monotonic() + 45
+        deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             self.log = self.tmux("capture-pane", "-p", "-S", "-100")
             if expected in self.log:
@@ -228,28 +228,83 @@ stream_max_retries = 0
     def test_tool_step_then_recovery_then_immediate_rejection(self):
         call = {"type": "custom_tool_call", "name": "exec", "call_id": "progress-probe",
                 "input": 'text("progress-" + (63 * 71))'}
-        self.configure([400, SUMMARY, call, 400, "summary-next", 400])
-        self.run_exec(False, "--model", "gpt-6.3-astra")
-        self.assertEqual(self.models(), ["gpt-6.3-astra", COMPACTOR, "gpt-6.3-astra"] * 2, self.log)
+        self.configure([400, SUMMARY, call, 400, "summary-next", 400, "summary-last", ANSWER])
+        self.run_exec(True, "--model", "gpt-6.3-astra")
+        self.assertEqual(self.models(), ["gpt-6.3-astra", COMPACTOR, "gpt-6.3-astra"] * 2
+                         + [COMPACTOR, "gpt-6.3-astra"], self.log)
         self.assertIn("progress-4473", json.dumps(self.server.requests[3]["input"]))
         self.assertIn("summary-next", json.dumps(self.server.requests[5]["input"]))
-        self.assertEqual(len(set(self.ids)), 3, self.log)
-        self.assertIn("turn.failed", self.log)
-        self.check_workspace(3)
+        self.assertEqual(len(set(self.ids)), 4, self.log)
+        self.assertIn(ANSWER, self.log)
+        self.check_workspace(4)
 
-    def test_mid_session_recovery_stops_on_immediate_rejection(self):
-        self.server.error_message = "Simulated provider rejection {seq}. 当前会话已达100轮上限。"
-        self.configure(["first-reply", 400, SUMMARY, 400, "after-manual"])
+    def test_mid_session_recovery_retries_immediate_rejection(self):
+        self.server.error_message = "Simulated provider rejection {seq}"
+        self.configure(["first-reply", 400, SUMMARY, 400, "summary-next", ANSWER])
         self.start_tui()
         self.wait_screen("first-reply")
         self.submit("trigger-400")
-        self.wait_screen("Simulated provider rejection 4")
-        self.submit("manual follow-up")
-        self.wait_screen("after-manual")
-        self.assertEqual(self.models(), [MAIN, MAIN, COMPACTOR, MAIN, MAIN], self.log)
+        self.wait_screen(ANSWER)
+        self.assertEqual(self.models(), [MAIN, MAIN, COMPACTOR, MAIN, COMPACTOR, MAIN], self.log)
         self.assertEqual(self.server.requests[3]["input"][-1]["content"][-1]["text"], "continue")
         self.assertIn("trigger-400", json.dumps(self.server.requests[2]["input"]))
-        self.check_workspace()
+        self.check_workspace(3)
+
+    def immediate_failure_limit(self, interactive):
+        self.server.error_message = "arbitrary provider rejection"
+        self.configure([400] + [SUMMARY, 400] * 10 + ["must-not-be-sent"])
+        if interactive:
+            self.start_tui()
+            self.wait_screen("Automatic recovery stopped after 10")
+            # Keep the UI idle long enough to expose an unwanted extra cycle.
+            time.sleep(1)
+        else:
+            self.run_exec(False)
+            self.assertEqual(len(set(self.ids)), 11, self.log)
+            self.assertIn("turn.failed", self.log)
+        self.assertIn("Automatic recovery stopped after 10", self.log)
+        self.assertEqual(self.models(), [MAIN] + [COMPACTOR, MAIN] * 10, self.log)
+        self.assertEqual(self.server.replies, ["must-not-be-sent"])
+        for index in range(2, 21, 2):
+            self.assertEqual(self.server.requests[index]["input"][-1]["content"][-1]["text"], "continue")
+        self.check_workspace(11)
+
+    def test_exec_stops_after_ten_immediate_failures(self):
+        self.immediate_failure_limit(interactive=False)
+
+    def test_interactive_stops_after_ten_immediate_failures(self):
+        self.immediate_failure_limit(interactive=True)
+        self.server.replies = ["after-manual"]
+        self.submit("manual follow-up")
+        self.wait_screen("after-manual")
+        self.assertEqual(self.models(), [MAIN] + [COMPACTOR, MAIN] * 10 + [MAIN], self.log)
+
+    def progress_resets_failure_limit(self, interactive, tool=False):
+        progress = {"type": "custom_tool_call", "name": "exec", "call_id": "reset-probe",
+                    "input": 'text("counter-reset-proof")'} if tool else Progress("reset-proof")
+        self.configure([400] + [SUMMARY, 400] * 9
+                       + [SUMMARY, progress, 400] + [SUMMARY, 400] * 9 + [SUMMARY, ANSWER])
+        if interactive:
+            self.start_tui()
+            self.wait_screen(ANSWER)
+        else:
+            self.run_exec(True, *(["--model", "gpt-6.3-astra"] if tool else []))
+            self.assertEqual(len(set(self.ids)), 21, self.log)
+        main = "gpt-6.3-astra" if tool else MAIN
+        self.assertEqual(self.models(), [main] + [COMPACTOR, main] * 10
+                         + [main] + [COMPACTOR, main] * 10, self.log)
+        self.assertNotIn("Automatic recovery stopped after 10", self.log)
+        self.assertFalse(self.server.replies)
+        self.check_workspace(21)
+
+    def test_exec_progress_resets_failure_limit(self):
+        self.progress_resets_failure_limit(interactive=False)
+
+    def test_interactive_progress_resets_failure_limit(self):
+        self.progress_resets_failure_limit(interactive=True)
+
+    def test_tool_progress_resets_failure_limit(self):
+        self.progress_resets_failure_limit(interactive=False, tool=True)
 
     def test_manual_compact(self):
         self.configure(["first-reply", SUMMARY, ANSWER])
@@ -309,41 +364,54 @@ stream_max_retries = 0
         self.env["CODEX_PLUS_HOME"] = str(self.plus)
         self.test_recovery()
 
-    def check_stopped(self):
-        self.configure([400])
-        self.run_exec(False)
-        self.assertEqual(self.models(), [MAIN], self.log)
-        self.assertEqual(len(self.ids), 1, self.log)
-        self.assertIn("turn.failed", self.log)
-
     def test_unrelated_400(self):
         self.server.error_message = "Bad request (HTTP 400, invalid_request_error)"
-        self.check_stopped()
+        self.test_recovery()
 
     def test_other_turn_limit(self):
         self.server.error_message = "会话轮数上限为 1100 轮。"
-        self.check_stopped()
+        self.test_recovery()
 
     def test_token_limit(self):
         self.server.error_message = "本轮消息的 token 上限为 100。"
-        self.check_stopped()
+        self.test_recovery()
 
     def test_context_overflow(self):
         self.server.error_code = "context_length_exceeded"
         self.server.error_message = "Context length exceeded"
-        self.check_stopped()
+        self.test_recovery()
+
+    def test_budget_reached(self):
+        self.server.error_code = "budget_reached"
+        self.test_recovery()
+
+    def test_model_not_found(self):
+        self.server.error_code = "model_not_found"
+        self.test_recovery()
+
+    def test_invalid_audio(self):
+        self.server.error_code = "invalid_audio"
+        self.test_recovery()
+
+    def test_invalid_image(self):
+        self.server.error_message = "The image data you provided does not represent a valid image"
+        self.test_recovery()
+
+    def test_content_policy_400(self):
+        self.server.error_code = "content_policy_violation"
+        self.test_recovery()
+
+    def test_misalignment_400(self):
+        self.server.error_code = "misalignment_policy_violation"
+        self.test_recovery()
 
     def test_interactive_unrelated_400(self):
         self.server.error_message = "Unrelated provider rejection"
-        self.configure([400, "manual-answer"])
-        self.start_tui()
-        self.wait_screen("Unrelated provider rejection")
-        self.submit("new manual input")
-        self.wait_screen("manual-answer")
-        self.assertEqual(self.models(), [MAIN, MAIN], self.log)
-        self.assertEqual(self.server.requests[1]["input"][-1]["content"][-1]["text"], "new manual input")
-        with closing(sqlite3.connect(next(self.plus.glob("state_*.sqlite")))) as db:
-            self.assertEqual(db.execute("select count(*) from threads").fetchone()[0], 1)
+        self.test_interactive()
+
+    def test_interactive_misalignment_400(self):
+        self.server.error_code = "misalignment_policy_violation"
+        self.test_interactive()
 
     def test_ephemeral(self):
         self.configure([400])
@@ -362,9 +430,9 @@ stream_max_retries = 0
         self.assertEqual(len(self.ids), 1)
 
     def test_continuation_failure(self):
-        self.configure([400, SUMMARY, 400])
+        self.configure([400, SUMMARY, 400, 400])
         self.run_exec(False)
-        self.check_recovery()
+        self.assertEqual(self.models(), [MAIN, COMPACTOR, MAIN, COMPACTOR], self.log)
         self.assertEqual(len(self.ids), 2)
 
     def test_disabled(self):

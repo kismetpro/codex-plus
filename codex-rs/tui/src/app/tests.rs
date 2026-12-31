@@ -9251,6 +9251,7 @@ async fn make_test_app() -> Box<App> {
         active_mcp_login_ids: HashMap::new(),
         pending_plugin_enabled_writes: HashMap::new(),
         pending_hook_enabled_writes: HashMap::new(),
+        model_recovery_immediate_failures: 0,
         _test_codex_home: test_codex_home,
     })
 }
@@ -9364,6 +9365,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             active_mcp_login_ids: HashMap::new(),
             pending_plugin_enabled_writes: HashMap::new(),
             pending_hook_enabled_writes: HashMap::new(),
+            model_recovery_immediate_failures: 0,
             _test_codex_home: test_codex_home,
         }),
         rx,

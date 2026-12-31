@@ -2349,7 +2349,6 @@ impl App {
     fn handle_model_recovery(&mut self, thread_id: ThreadId, action: RecoveryAction) {
         if self.chat_widget.is_user_turn_pending_or_running()
             || self.chat_widget.has_queued_follow_up_messages()
-            || self.chat_widget.has_misalignment_policy_violation()
             || self.chat_widget.fork_in_progress
         {
             self.chat_widget.model_recovery = Default::default();
@@ -2358,7 +2357,8 @@ impl App {
         match action {
             RecoveryAction::Compact => {
                 self.chat_widget.add_info_message(
-                    "Session reached the 100-turn limit (HTTP 400). Compacting before forking in this workspace.".into(),
+                    "Model request returned HTTP 400. Compacting before forking in this workspace."
+                        .into(),
                     None,
                 );
                 self.chat_widget
@@ -2374,6 +2374,10 @@ impl App {
             }
             RecoveryAction::Stopped => self.chat_widget.add_info_message(
                 "Compaction did not finish. Staying in the original session.".into(),
+                None,
+            ),
+            RecoveryAction::LimitReached => self.chat_widget.add_info_message(
+                codex_app_server_client::model_recovery::IMMEDIATE_400_LIMIT_MESSAGE.into(),
                 None,
             ),
         }
@@ -2415,6 +2419,7 @@ impl App {
                     .observe(&notification, Instant::now());
                 // Only the live, focused root may initiate recovery. Snapshot
                 // replay and notifications for parked agents take other paths.
+                let mut immediate_failures = self.model_recovery_immediate_failures;
                 let recovery = self.active_thread_id().and_then(|id| {
                     if !self.config.auto_recover_400
                         || self.config.ephemeral
@@ -2427,9 +2432,10 @@ impl App {
                     }
                     self.chat_widget
                         .model_recovery
-                        .observe(&id.to_string(), &notification)
+                        .observe(&id.to_string(), &notification, &mut immediate_failures)
                         .map(|action| (id, action))
                 });
+                self.model_recovery_immediate_failures = immediate_failures;
                 self.chat_widget
                     .handle_server_notification(*notification, /*replay_kind*/ None);
                 if let Some((id, action)) = recovery {

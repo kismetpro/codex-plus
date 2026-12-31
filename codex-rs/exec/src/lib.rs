@@ -30,8 +30,9 @@ use codex_app_server_client::InProcessAppServerClient;
 use codex_app_server_client::InProcessClientStartArgs;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_client::model_recovery::Action as RecoveryAction;
+use codex_app_server_client::model_recovery::IMMEDIATE_400_LIMIT_MESSAGE;
 use codex_app_server_client::model_recovery::Recovery;
-use codex_app_server_client::model_recovery::model_session_limit;
+use codex_app_server_client::model_recovery::model_http_400;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigWarningNotification;
 use codex_app_server_protocol::GetAuthStatusParams;
@@ -1505,6 +1506,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 // Preserve the effective session, including the cwd on resume.
                 recovery = Some(Box::new(ExecRecovery {
                     state: Recovery::Idle,
+                    immediate_failures: 0,
                     fork: ThreadForkParams {
                         cwd: Some(session_configured.cwd.to_string_lossy().into_owned()),
                         model: Some(session_configured.model.clone()),
@@ -1633,6 +1635,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
 
 struct ExecRecovery {
     state: Recovery,
+    immediate_failures: usize,
     fork: ThreadForkParams,
     next: TurnStartParams,
 }
@@ -1810,19 +1813,20 @@ async fn finish_turn(
                     ) {
                         if let ServerNotification::Error(n) = &notification
                             && !n.will_retry
-                            && model_session_limit(&n.error)
+                            && model_http_400(&n.error)
                             && !plan.state.compacting()
                         {
                             // Wait for the authoritative turn completion before acting.
                             continue;
                         }
-                        match plan
-                            .state
-                            .observe(&primary_thread_id_for_requests, &notification)
-                        {
+                        match plan.state.observe(
+                            &primary_thread_id_for_requests,
+                            &notification,
+                            &mut plan.immediate_failures,
+                        ) {
                             Some(RecoveryAction::Compact) if !error_seen => {
                                 event_processor.process_warning(
-                                    "Session reached the 100-turn limit (HTTP 400). Compacting before forking in this workspace.".into(),
+                                    "Model request returned HTTP 400. Compacting before forking in this workspace.".into(),
                                 );
                                 let _: ThreadCompactStartResponse = send_request_with_response(
                                     &client,
@@ -1867,6 +1871,7 @@ async fn finish_turn(
                                 history_mode = fork.thread.history_mode;
                                 event_processor
                                     .print_thread_started(&primary_thread_id_for_requests);
+                                plan.state = Recovery::AwaitingContinue;
                                 let next: TurnStartResponse = send_request_with_response(
                                     &client,
                                     ClientRequest::TurnStart {
@@ -1890,6 +1895,10 @@ async fn finish_turn(
                                 event_processor.process_warning(
                                     "Compaction did not finish. No fork was created.".into(),
                                 );
+                            }
+                            Some(RecoveryAction::LimitReached) => {
+                                error_seen = true;
+                                event_processor.process_warning(IMMEDIATE_400_LIMIT_MESSAGE.into());
                             }
                             _ => {}
                         }
@@ -2436,6 +2445,21 @@ fn should_process_notification(
             notification.thread_id == thread_id && notification.turn_id == turn_id
         }
         ServerNotification::RawResponseItemCompleted(notification) => {
+            notification.thread_id == thread_id && notification.turn_id == turn_id
+        }
+        ServerNotification::AgentMessageDelta(notification) => {
+            notification.thread_id == thread_id && notification.turn_id == turn_id
+        }
+        ServerNotification::PlanDelta(notification) => {
+            notification.thread_id == thread_id && notification.turn_id == turn_id
+        }
+        ServerNotification::ReasoningTextDelta(notification) => {
+            notification.thread_id == thread_id && notification.turn_id == turn_id
+        }
+        ServerNotification::ReasoningSummaryTextDelta(notification) => {
+            notification.thread_id == thread_id && notification.turn_id == turn_id
+        }
+        ServerNotification::ReasoningSummaryPartAdded(notification) => {
             notification.thread_id == thread_id && notification.turn_id == turn_id
         }
         ServerNotification::McpToolCallProgress(notification) => {

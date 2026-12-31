@@ -606,6 +606,8 @@ pub(crate) struct App {
     backend_event_generations: HashMap<crate::backend_id::BackendId, uuid::Uuid>,
     backend_registry: backend_registry::BackendRegistry,
     pub(crate) thread_views: ThreadViews,
+    /// Retained when recovery replaces the active widget with its fork.
+    model_recovery_immediate_failures: usize,
     model_offers: model_welcome::Introductions,
     workspace_command_runner: Option<WorkspaceCommandRunner>,
     /// Legacy bootstrap and server-setting inputs; local preferences live in `local_settings`.

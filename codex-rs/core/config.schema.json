@@ -8518,7 +8518,7 @@
       "description": "Machine-local realtime audio device preferences used by realtime voice."
     },
     "auto_recover_400": {
-      "description": "Compact, fork and continue on an HTTP 400 reporting the 100-turn session limit. A continuation must complete a model request before recovering again. Defaults to true.",
+      "description": "Compact, fork and continue on any model HTTP 400. Stop after 10 consecutive automatic continuations fail immediately. Defaults to true.",
       "type": "boolean"
     },
     "auto_review": {

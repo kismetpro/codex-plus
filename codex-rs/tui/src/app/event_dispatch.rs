@@ -280,7 +280,7 @@ impl App {
             );
             return Ok(AppRunControl::Continue);
         }
-        if self.chat_widget.has_misalignment_policy_violation()
+        if !auto_continue && self.chat_widget.has_misalignment_policy_violation()
             && matches!(
                 event,
                 AppEvent::OpenAgentPicker

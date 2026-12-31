@@ -96,7 +96,6 @@ pub enum SpendLimitScope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodexErrorSubreason {
-    SessionTurnLimit,
     ModelNotInAccessibleCatalog,
     UnsupportedValue,
     RouteRateLimitExceeded,
@@ -106,6 +105,7 @@ pub enum CodexErrorSubreason {
 pub struct CodexErr {
     details: CodexErrorDetails,
     subreason: Option<CodexErrorSubreason>,
+    http_400: bool,
     retry_after: Option<RetryAfter>,
     agent_context: Option<AgentErrorContext>,
 }
@@ -345,6 +345,7 @@ impl From<CodexErrorDetails> for CodexErr {
         Self {
             details,
             subreason: None,
+            http_400: false,
             retry_after: None,
             agent_context: None,
         }
@@ -397,6 +398,7 @@ macro_rules! codex_err_unit_constructors {
             pub const $variant: Self = Self {
                 details: CodexErrorDetails::$variant,
                 subreason: None,
+                http_400: false,
                 retry_after: None,
                 agent_context: None,
             };
@@ -481,6 +483,17 @@ impl CodexErr {
 
     pub fn with_subreason(mut self, subreason: Option<CodexErrorSubreason>) -> Self {
         self.subreason = subreason;
+        self
+    }
+
+    /// Whether the provider returned HTTP 400 before semantic classification.
+    pub fn is_http_400(&self) -> bool {
+        self.http_400
+    }
+
+    /// Retain HTTP 400 independently of the semantic error and diagnostic subreason.
+    pub fn with_http_400(mut self) -> Self {
+        self.http_400 = true;
         self
     }
 

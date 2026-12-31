@@ -838,7 +838,7 @@ pub struct Config {
     /// Optional provider-local model for summaries, independent of the conversation model.
     pub compact_model: Option<String>,
 
-    /// Recover from repeated 100-turn limit errors after successful model steps.
+    /// Recover from model HTTP 400 errors with a limit of 10 consecutive immediate continuation failures.
     pub auto_recover_400: bool,
 
     /// Compact prompt override.

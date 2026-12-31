@@ -1,7 +1,8 @@
 # Codex Plus only. Set this to a model ID available on your current provider.
 # compact_model = "gpt-5-mini"
 
-# Only for HTTP 400 reporting the 100-turn session limit.
-# Compact → fork in this workspace → continue, again after each successful model step.
+# On any model HTTP 400, compact → fork in this workspace → send English continue.
+# Stop after 10 consecutive automatic continue turns fail immediately with HTTP 400.
+# Model output or a tool call resets the consecutive-failure count.
 auto_recover_400 = true
 check_for_update_on_startup = false

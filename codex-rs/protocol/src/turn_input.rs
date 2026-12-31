@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use ts_rs::TS;
 
-/// Marks only the automatic "continue" sent after a session-limit fork.
+/// Marks the automatic "continue" sent after an HTTP 400 recovery fork.
 pub const SESSION_LIMIT_CONTINUATION: &str = "session_limit_continuation";
 
 /// Result of stopping an unfinished root turn so another worker can recover it.

@@ -106,7 +106,6 @@ use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
-use codex_protocol::error::CodexErrorSubreason;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::error::UsageLimitReachedError;
 use codex_protocol::items::PlanItem;
@@ -218,10 +217,6 @@ async fn preserve_initial_input_during<T>(
         .ok_or_else(|| CodexErr::Fatal("initial input missing after turn preparation".into()))?;
     Ok(result)
 }
-
-/// Turn-scoped evidence of a completed model step. Summaries and partial streams
-/// never set this, even when they emit usage or tool notifications.
-struct CompletedModelStep;
 
 /// Takes initial turn input and runs a loop where, at each sampling request,
 /// the model replies with either:
@@ -1120,7 +1115,13 @@ pub(crate) async fn run_turn(
                 ) =>
             {
                 sess.track_turn_codex_error(turn_context.as_ref(), &codex_error);
-                let error = CodexErrorInfo::BadRequest;
+                let error = if turn_context.config.auto_recover_400 && codex_error.is_http_400() {
+                    CodexErrorInfo::ResponseStreamConnectionFailed {
+                        http_status_code: Some(400),
+                    }
+                } else {
+                    CodexErrorInfo::BadRequest
+                };
                 sess.emit_turn_error_lifecycle(
                     turn_context.as_ref(),
                     error.clone(),
@@ -1162,20 +1163,8 @@ pub(crate) async fn run_turn(
                 let mut error_event = terminal_error_event(&e, /*message_prefix*/ None);
                 // Only mark failures of model sampling. Compaction failures and
                 // errors from local commands must never start a recovery cycle.
-                // A fork rejected on its first request would repeat forever. After
-                // a successful step, the same automatic turn can recover again.
-                if turn_context.config.auto_recover_400
-                    && e.subreason() == Some(CodexErrorSubreason::SessionTurnLimit)
-                    && (turn_context
-                        .turn_metadata_state
-                        .current_turn_trigger()
-                        .as_deref()
-                        != Some(codex_protocol::turn_input::SESSION_LIMIT_CONTINUATION)
-                        || turn_context
-                            .extension_data
-                            .get::<CompletedModelStep>()
-                            .is_some())
-                {
+                // The CLI coordinates the consecutive immediate-failure limit across forks.
+                if turn_context.config.auto_recover_400 && e.is_http_400() {
                     error_event.codex_error_info =
                         Some(CodexErrorInfo::ResponseStreamConnectionFailed {
                             http_status_code: Some(400),
@@ -4018,9 +4007,6 @@ async fn try_run_sampling_request(
                         Err(error) => break Err(error.into()),
                     };
                     continue;
-                }
-                if !interrupted {
-                    turn_store.get_or_init(|| CompletedModelStep);
                 }
                 if let Some(false) = end_turn {
                     needs_follow_up = true;

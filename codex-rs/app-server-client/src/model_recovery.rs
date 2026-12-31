@@ -1,22 +1,30 @@
 //! Coordinates live CLI events. Only a successful, installed summary may be forked.
-//! Each UI widget owns its state. A new widget never inherits its parent's pending actions.
+//! Each UI widget owns its pending actions. The caller retains the failure count across forks.
 use codex_app_server_protocol::CodexErrorInfo;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::TurnError;
 use codex_app_server_protocol::TurnStatus;
+use codex_protocol::models::ResponseItem;
+
+pub const MAX_IMMEDIATE_400_FAILURES: usize = 10;
+pub const IMMEDIATE_400_LIMIT_MESSAGE: &str = "Automatic recovery stopped after 10 consecutive automatic continue turns immediately returned HTTP 400. No further compaction or fork was started.";
 
 #[derive(Debug, Default)]
 pub enum Recovery {
     #[default]
     Idle,
-    Sampling(String),
+    Sampling {
+        turn: String,
+        automatic: bool,
+        progressed: bool,
+    },
     AwaitingCompact,
     Compacting {
         turn: String,
         installed: bool,
     },
-    /// Tag the fork's startup prompt so Core can reject a no-progress loop.
+    /// The next live turn is the automatic prompt submitted after a recovery fork.
     AwaitingContinue,
 }
 
@@ -25,19 +33,75 @@ pub enum Action {
     Compact,
     Fork { compact_turn: String },
     Stopped,
+    LimitReached,
 }
 
-pub fn model_session_limit(error: &TurnError) -> bool {
+pub fn model_http_400(error: &TurnError) -> bool {
     matches!(
         error.codex_error_info,
         Some(CodexErrorInfo::ResponseStreamConnectionFailed {
             http_status_code: Some(400)
         })
-    ) && serde_json::from_str::<serde_json::Value>(&error.message)
-        .ok()
-        .as_ref()
-        .and_then(|body| body.get("error"))
-        .is_some_and(codex_api::is_session_turn_limit)
+    )
+}
+
+fn model_item(item: &ThreadItemPayload) -> bool {
+    matches!(
+        item,
+        ThreadItemPayload::AgentMessage { .. }
+            | ThreadItemPayload::Reasoning { .. }
+            | ThreadItemPayload::Plan { .. }
+            | ThreadItemPayload::CommandExecution { .. }
+            | ThreadItemPayload::FileChange { .. }
+            | ThreadItemPayload::McpToolCall { .. }
+            | ThreadItemPayload::DynamicToolCall { .. }
+            | ThreadItemPayload::CollabAgentToolCall { .. }
+            | ThreadItemPayload::WebSearch(_)
+            | ThreadItemPayload::ImageView { .. }
+            | ThreadItemPayload::Sleep(_)
+            | ThreadItemPayload::ImageGeneration(_)
+    )
+}
+
+/// Accepted user input, hooks, summaries and tool replies also produce raw items.
+fn raw_model_item(item: &ResponseItem) -> bool {
+    match item {
+        ResponseItem::Message { role, .. } => role == "assistant",
+        ResponseItem::Reasoning { .. }
+        | ResponseItem::LocalShellCall { .. }
+        | ResponseItem::FunctionCall { .. }
+        | ResponseItem::CustomToolCall { .. }
+        | ResponseItem::ToolSearchCall { .. }
+        | ResponseItem::WebSearchCall { .. }
+        | ResponseItem::ImageGenerationCall { .. } => true,
+        _ => false,
+    }
+}
+
+fn progress_turn(event: &ServerNotification) -> Option<(&str, &str)> {
+    match event {
+        ServerNotification::ItemStarted(n) if model_item(&n.item.payload) => {
+            Some((&n.thread_id, &n.turn_id))
+        }
+        ServerNotification::ItemCompleted(n) if model_item(&n.item.payload) => {
+            Some((&n.thread_id, &n.turn_id))
+        }
+        ServerNotification::RawResponseItemCompleted(n) if raw_model_item(&n.item) => {
+            Some((&n.thread_id, &n.turn_id))
+        }
+        ServerNotification::AgentMessageDelta(n) if !n.delta.is_empty() => {
+            Some((&n.thread_id, &n.turn_id))
+        }
+        ServerNotification::PlanDelta(n) if !n.delta.is_empty() => Some((&n.thread_id, &n.turn_id)),
+        ServerNotification::ReasoningTextDelta(n) if !n.delta.is_empty() => {
+            Some((&n.thread_id, &n.turn_id))
+        }
+        ServerNotification::ReasoningSummaryTextDelta(n) if !n.delta.is_empty() => {
+            Some((&n.thread_id, &n.turn_id))
+        }
+        ServerNotification::ReasoningSummaryPartAdded(n) => Some((&n.thread_id, &n.turn_id)),
+        _ => None,
+    }
 }
 
 impl Recovery {
@@ -46,7 +110,22 @@ impl Recovery {
     }
 
     /// Call only for live notifications, never a restored thread snapshot.
-    pub fn observe(&mut self, thread: &str, event: &ServerNotification) -> Option<Action> {
+    pub fn observe(
+        &mut self,
+        thread: &str,
+        event: &ServerNotification,
+        immediate_failures: &mut usize,
+    ) -> Option<Action> {
+        if let Self::Sampling {
+            turn, progressed, ..
+        } = self
+            && progress_turn(event).is_some_and(|(event_thread, event_turn)| {
+                event_thread == thread && event_turn == turn.as_str()
+            })
+        {
+            *progressed = true;
+            *immediate_failures = 0;
+        }
         match event {
             ServerNotification::TurnStarted(n) if n.thread_id == thread => {
                 let id = &n.turn.id;
@@ -55,8 +134,22 @@ impl Recovery {
                         turn: id.clone(),
                         installed: false,
                     },
-                    Self::Compacting { turn, .. } if turn == id => return None,
-                    _ => Self::Sampling(id.clone()),
+                    Self::Compacting { turn, .. } | Self::Sampling { turn, .. } if turn == id => {
+                        return None;
+                    }
+                    Self::AwaitingContinue => Self::Sampling {
+                        turn: id.clone(),
+                        automatic: true,
+                        progressed: false,
+                    },
+                    _ => {
+                        *immediate_failures = 0;
+                        Self::Sampling {
+                            turn: id.clone(),
+                            automatic: false,
+                            progressed: false,
+                        }
+                    }
                 };
             }
             ServerNotification::ItemCompleted(n) if n.thread_id == thread => {
@@ -70,13 +163,27 @@ impl Recovery {
             ServerNotification::TurnCompleted(n) if n.thread_id == thread => {
                 let done = &n.turn;
                 match self {
-                    Self::Sampling(turn) if *turn == done.id => {
+                    Self::Sampling {
+                        turn,
+                        automatic,
+                        progressed,
+                    } if *turn == done.id => {
                         if done.status == TurnStatus::Failed
-                            && done.error.as_ref().is_some_and(model_session_limit)
+                            && done.error.as_ref().is_some_and(model_http_400)
                         {
+                            if *automatic && !*progressed {
+                                *immediate_failures = immediate_failures.saturating_add(1);
+                                if *immediate_failures >= MAX_IMMEDIATE_400_FAILURES {
+                                    *self = Self::Idle;
+                                    return Some(Action::LimitReached);
+                                }
+                            } else {
+                                *immediate_failures = 0;
+                            }
                             *self = Self::AwaitingCompact;
                             return Some(Action::Compact);
                         }
+                        *immediate_failures = 0;
                         *self = Self::Idle;
                     }
                     Self::Compacting { turn, installed } if *turn == done.id => {
@@ -98,5 +205,206 @@ impl Recovery {
             _ => {}
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn started() -> ServerNotification {
+        serde_json::from_value(json!({
+            "method": "turn/started",
+            "params": {"threadId": "thread", "turn": {
+                "id": "turn", "items": [], "status": "inProgress"
+            }}
+        }))
+        .expect("turn start notification")
+    }
+
+    fn completed(status: &str, http_status: Option<u16>) -> ServerNotification {
+        serde_json::from_value(json!({
+            "method": "turn/completed",
+            "params": {"threadId": "thread", "turn": {
+                "id": "turn", "items": [], "status": status,
+                "error": http_status.map(|status| json!({
+                    "message": "arbitrary provider message",
+                    "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": status}}
+                }))
+            }}
+        }))
+        .expect("turn completion notification")
+    }
+
+    fn item(payload: serde_json::Value) -> ServerNotification {
+        serde_json::from_value(json!({
+            "method": "item/completed",
+            "params": {"threadId": "thread", "turnId": "turn", "item": payload, "completedAtMs": 1}
+        }))
+        .expect("item completion notification")
+    }
+
+    #[test]
+    fn ten_immediate_continuation_failures_stop_across_forks() {
+        let mut failures = 0;
+        let mut recovery = Recovery::Idle;
+        recovery.observe("thread", &started(), &mut failures);
+        assert_eq!(
+            recovery.observe("thread", &completed("failed", Some(400)), &mut failures),
+            Some(Action::Compact)
+        );
+        assert_eq!(failures, 0);
+        for attempt in 1..=10 {
+            // A fresh UI widget keeps only the caller's accumulated failure count.
+            let mut recovery = Recovery::AwaitingContinue;
+            recovery.observe("thread", &started(), &mut failures);
+            recovery.observe("thread", &started(), &mut failures);
+            recovery.observe(
+                "thread",
+                &item(json!({"type": "userMessage", "id": "input", "content": []})),
+                &mut failures,
+            );
+            assert_eq!(
+                recovery.observe("thread", &completed("failed", Some(400)), &mut failures),
+                Some(if attempt == 10 {
+                    Action::LimitReached
+                } else {
+                    Action::Compact
+                })
+            );
+            assert_eq!(failures, attempt);
+            assert_eq!(
+                recovery.observe("thread", &completed("failed", Some(400)), &mut failures),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn model_output_and_tool_calls_reset_immediate_failures() {
+        for output in [
+            json!({"type": "agentMessage", "id": "message", "text": "progress"}),
+            json!({"type": "reasoning", "id": "reasoning", "summary": ["progress"]}),
+            json!({"type": "dynamicToolCall", "id": "tool", "tool": "example", "arguments": {}, "status": "inProgress"}),
+        ] {
+            let mut failures = 9;
+            let mut recovery = Recovery::AwaitingContinue;
+            recovery.observe("thread", &started(), &mut failures);
+            recovery.observe("thread", &item(output), &mut failures);
+            assert_eq!(failures, 0);
+            assert_eq!(
+                recovery.observe("thread", &completed("failed", Some(400)), &mut failures),
+                Some(Action::Compact)
+            );
+            assert_eq!(failures, 0);
+        }
+    }
+
+    #[test]
+    fn unrelated_and_stale_output_cannot_reset_the_counter() {
+        let mut failures = 9;
+        let mut recovery = Recovery::AwaitingContinue;
+        recovery.observe("thread", &started(), &mut failures);
+        for (thread, turn) in [("other", "turn"), ("thread", "old")] {
+            let event = serde_json::from_value(json!({
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": thread, "turnId": turn, "itemId": "message", "delta": "progress"}
+            })).expect("text delta notification");
+            recovery.observe("thread", &event, &mut failures);
+        }
+        assert_eq!(
+            recovery.observe("thread", &completed("failed", Some(400)), &mut failures),
+            Some(Action::LimitReached)
+        );
+    }
+
+    #[test]
+    fn raw_inputs_and_compaction_items_are_not_model_progress() {
+        let mut failures = 9;
+        let mut recovery = Recovery::AwaitingContinue;
+        recovery.observe("thread", &started(), &mut failures);
+        for input in [
+            json!({"type": "message", "role": "user", "content": []}),
+            json!({"type": "message", "role": "developer", "content": []}),
+            json!({"type": "context_compaction"}),
+            json!({"type": "function_call_output", "output": "tool reply"}),
+        ] {
+            let event = serde_json::from_value(json!({
+                "method": "rawResponseItem/completed",
+                "params": {"threadId": "thread", "turnId": "turn", "item": input}
+            }))
+            .expect("raw item notification");
+            recovery.observe("thread", &event, &mut failures);
+        }
+        recovery.observe(
+            "thread",
+            &item(json!({"type": "contextCompaction", "id": "compact"})),
+            &mut failures,
+        );
+        assert_eq!(
+            recovery.observe("thread", &completed("failed", Some(400)), &mut failures),
+            Some(Action::LimitReached)
+        );
+    }
+
+    #[test]
+    fn compaction_requires_an_installed_summary_and_preserves_the_counter() {
+        for installed in [false, true] {
+            let mut failures = 9;
+            let mut recovery = Recovery::AwaitingCompact;
+            recovery.observe("thread", &started(), &mut failures);
+            if installed {
+                recovery.observe(
+                    "thread",
+                    &item(json!({"type": "contextCompaction", "id": "compact"})),
+                    &mut failures,
+                );
+            }
+            assert_eq!(
+                recovery.observe("thread", &completed("completed", None), &mut failures),
+                Some(if installed {
+                    Action::Fork {
+                        compact_turn: "turn".into(),
+                    }
+                } else {
+                    Action::Stopped
+                })
+            );
+            assert_eq!(failures, 9);
+        }
+        let mut recovery = Recovery::AwaitingCompact;
+        let mut failures = 9;
+        recovery.observe("thread", &started(), &mut failures);
+        assert_eq!(
+            recovery.observe("thread", &completed("failed", Some(400)), &mut failures),
+            Some(Action::Stopped)
+        );
+    }
+
+    #[test]
+    fn manual_turns_and_normal_completion_reset_the_counter() {
+        let mut failures = 9;
+        let mut recovery = Recovery::Idle;
+        recovery.observe("thread", &started(), &mut failures);
+        assert_eq!(failures, 0);
+        assert_eq!(
+            recovery.observe("thread", &completed("failed", Some(400)), &mut failures),
+            Some(Action::Compact)
+        );
+        for (status, code) in [
+            ("completed", None),
+            ("failed", Some(403)),
+            ("interrupted", None),
+        ] {
+            let mut recovery = Recovery::AwaitingContinue;
+            failures = 9;
+            recovery.observe("thread", &started(), &mut failures);
+            assert_eq!(
+                recovery.observe("thread", &completed(status, code), &mut failures),
+                None
+            );
+            assert_eq!(failures, 0);
+        }
     }
 }

@@ -11,6 +11,39 @@ const X_OPENAI_AUTHORIZATION_ERROR_HEADER: &str = "x-openai-authorization-error"
 const X_ERROR_JSON_HEADER: &str = "x-error-json";
 
 #[test]
+fn http_400_recovery_marker_survives_error_classification() {
+    for body in [
+        "non-JSON provider rejection".to_owned(),
+        "{}".to_owned(),
+        serde_json::json!({"error": {"message": "The image data you provided does not represent a valid image"}}).to_string(),
+    ].into_iter().chain([
+        "invalid_request_error", "context_length_exceeded", "budget_reached",
+        "invalid_audio", "model_not_found", "content_policy_violation",
+        "cyber_policy", "bio_policy", "invalid_prompt", "misalignment_policy_violation",
+    ].into_iter().map(|code| serde_json::json!({"error": {"code": code, "message": "arbitrary text"}}).to_string())) {
+        for status in [http::StatusCode::BAD_REQUEST, http::StatusCode::FORBIDDEN] {
+            let error = map_api_error(ApiError::Transport(TransportError::Http {
+                status, url: None, headers: None, body: Some(body.clone()), retry_after: None,
+            }));
+            assert_eq!(error.is_http_400(), status == http::StatusCode::BAD_REQUEST, "{body}");
+        }
+    }
+    assert!(
+        map_api_error(ApiError::Api {
+            status: http::StatusCode::BAD_REQUEST,
+            message: "arbitrary text".into()
+        })
+        .is_http_400()
+    );
+    assert!(
+        !map_api_error(ApiError::InvalidRequest {
+            message: "local validation".into()
+        })
+        .is_http_400()
+    );
+}
+
+#[test]
 fn map_api_error_maps_server_overloaded() {
     let err = map_api_error(ApiError::ServerOverloaded { retry_after: None });
     assert!(matches!(err.details(), CodexErrorDetails::ServerOverloaded));

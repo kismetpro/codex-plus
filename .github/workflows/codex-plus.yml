@@ -53,6 +53,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/codex-plus/build-linux.sh
+      - name: Test HTTP 400 classification and recovery state
+        working-directory: codex-rs
+        run: |
+          cargo test --locked --profile "$PROFILE" -p codex-api --lib api_bridge::tests
+          cargo test --locked --profile "$PROFILE" -p codex-app-server-client --lib model_recovery
       - name: Install privately and test the packaged tools on loopback
         run: |
           HOME="$(mktemp -d "$HOME/plus-test.XXXXXXXX")"

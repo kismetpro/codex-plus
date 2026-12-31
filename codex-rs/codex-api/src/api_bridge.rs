@@ -23,34 +23,16 @@ use codex_protocol::protocol::MisalignmentErrorDetails;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// Inspect only the provider's error.message, never its code, request details or tool output.
-/// The caller must also verify that this is a model response with HTTP status 400.
-pub fn is_session_turn_limit(error: &Value) -> bool {
-    const KNOWN_MESSAGE: &str = "GPT New: 当前会话已达 100 轮上限，请新开会话继续。上限按历史助手轮数计算，工具调用也可能增加轮数。本次请求不计分，已有记录仍按会话质量判定。 (HTTP 400, invalid_request_error)";
-    let Some(message) = error.get("message").and_then(Value::as_str) else {
-        return false;
-    };
-    if message.trim() == KNOWN_MESSAGE {
-        return true;
-    }
-
-    // Allow changes to spacing, wording, prefix and the explanatory suffix.
-    // A different count (e.g. 1000 tokens or 1100 turns) must not match 100.
-    let text: String = message.chars().filter(|ch| !ch.is_whitespace()).collect();
-    let limit = ["上限", "限制", "最多", "最大轮数", "最大轮次"]
-        .into_iter()
-        .any(|phrase| text.contains(phrase));
-    let turns = ["100轮", "轮数", "轮次", "100回合", "回合数"]
-        .into_iter()
-        .any(|phrase| text.contains(phrase));
-    limit
-        && turns
-        && text
-            .split(|ch: char| !ch.is_ascii_digit())
-            .any(|n| n == "100")
-}
-
 pub fn map_api_error(err: ApiError) -> CodexErr {
+    // Preserve the transport status through provider-specific classifications.
+    let http_400 = matches!(
+        &err,
+        ApiError::Transport(TransportError::Http { status, .. })
+            | ApiError::Api { status, .. }
+            | ApiError::ModelNotFound { status: Some(status), .. }
+            | ApiError::ContentPolicyViolation { status: Some(status), .. }
+            if *status == http::StatusCode::BAD_REQUEST
+    );
     let retry_after = match &err {
         ApiError::Retryable { retry_after, .. }
         | ApiError::RateLimitExceeded { retry_after, .. }
@@ -83,6 +65,11 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
         | ApiError::MisalignmentPolicyViolation { .. } => None,
     };
     let error = map_api_error_details(err);
+    let error = if http_400 {
+        error.with_http_400()
+    } else {
+        error
+    };
     match retry_after {
         Some(retry_after) => error.with_retry_after(retry_after),
         None => error,
@@ -257,9 +244,6 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                         CodexErr::InvalidImageRequest()
                     } else {
                         let subreason = provider_error.and_then(|error| {
-                            if is_session_turn_limit(error) {
-                                return Some(CodexErrorSubreason::SessionTurnLimit);
-                            }
                             (error.get("type")?.as_str()? == "invalid_request_error"
                                 && error.get("code")?.as_str()? == "unsupported_value")
                                 .then_some(CodexErrorSubreason::UnsupportedValue)
