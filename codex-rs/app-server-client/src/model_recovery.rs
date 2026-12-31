@@ -18,6 +18,7 @@ pub enum Recovery {
         turn: String,
         automatic: bool,
         progressed: bool,
+        inline_compacting: bool,
     },
     AwaitingCompact,
     Compacting {
@@ -117,14 +118,45 @@ impl Recovery {
         immediate_failures: &mut usize,
     ) -> Option<Action> {
         if let Self::Sampling {
-            turn, progressed, ..
+            turn,
+            progressed,
+            inline_compacting,
+            ..
         } = self
-            && progress_turn(event).is_some_and(|(event_thread, event_turn)| {
-                event_thread == thread && event_turn == turn.as_str()
-            })
         {
-            *progressed = true;
-            *immediate_failures = 0;
+            // Inline context compaction shares the sampling turn's ID. Its raw
+            // assistant summary must not count as progress by the main model.
+            match event {
+                ServerNotification::ItemStarted(n)
+                    if n.thread_id == thread
+                        && n.turn_id == *turn
+                        && matches!(
+                            n.item.payload,
+                            ThreadItemPayload::ContextCompaction { .. }
+                        ) =>
+                {
+                    *inline_compacting = true;
+                }
+                ServerNotification::ItemCompleted(n)
+                    if n.thread_id == thread
+                        && n.turn_id == *turn
+                        && matches!(
+                            n.item.payload,
+                            ThreadItemPayload::ContextCompaction { .. }
+                        ) =>
+                {
+                    *inline_compacting = false;
+                }
+                _ => {}
+            }
+            if !*inline_compacting
+                && progress_turn(event).is_some_and(|(event_thread, event_turn)| {
+                    event_thread == thread && event_turn == turn.as_str()
+                })
+            {
+                *progressed = true;
+                *immediate_failures = 0;
+            }
         }
         match event {
             ServerNotification::TurnStarted(n) if n.thread_id == thread => {
@@ -141,6 +173,7 @@ impl Recovery {
                         turn: id.clone(),
                         automatic: true,
                         progressed: false,
+                        inline_compacting: false,
                     },
                     _ => {
                         *immediate_failures = 0;
@@ -148,6 +181,7 @@ impl Recovery {
                             turn: id.clone(),
                             automatic: false,
                             progressed: false,
+                            inline_compacting: false,
                         }
                     }
                 };
@@ -167,6 +201,7 @@ impl Recovery {
                         turn,
                         automatic,
                         progressed,
+                        ..
                     } if *turn == done.id => {
                         if done.status == TurnStatus::Failed
                             && done.error.as_ref().is_some_and(model_http_400)
@@ -346,6 +381,53 @@ mod tests {
             recovery.observe("thread", &completed("failed", Some(400)), &mut failures),
             Some(Action::LimitReached)
         );
+    }
+
+    #[test]
+    fn inline_compaction_summaries_are_not_main_model_progress() {
+        for model_progress_after_summary in [false, true] {
+            let mut failures = 9;
+            let mut recovery = Recovery::AwaitingContinue;
+            recovery.observe("thread", &started(), &mut failures);
+            let compaction_start = serde_json::from_value(json!({
+                "method": "item/started",
+                "params": {"threadId": "thread", "turnId": "turn", "startedAtMs": 1,
+                    "item": {"type": "contextCompaction", "id": "inline-compact"}}
+            }))
+            .expect("compaction start notification");
+            recovery.observe("thread", &compaction_start, &mut failures);
+            let summary = serde_json::from_value(json!({
+                "method": "rawResponseItem/completed",
+                "params": {"threadId": "thread", "turnId": "turn", "item": {
+                    "type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "compaction summary"}]
+                }}
+            }))
+            .expect("raw summary notification");
+            recovery.observe("thread", &summary, &mut failures);
+            assert_eq!(failures, 9);
+            recovery.observe(
+                "thread",
+                &item(json!({"type": "contextCompaction", "id": "inline-compact"})),
+                &mut failures,
+            );
+            if model_progress_after_summary {
+                recovery.observe(
+                    "thread",
+                    &item(json!({"type": "agentMessage", "id": "answer", "text": "progress"})),
+                    &mut failures,
+                );
+            }
+            assert_eq!(
+                recovery.observe("thread", &completed("failed", Some(400)), &mut failures),
+                Some(if model_progress_after_summary {
+                    Action::Compact
+                } else {
+                    Action::LimitReached
+                })
+            );
+            assert_eq!(failures, if model_progress_after_summary { 0 } else { 10 });
+        }
     }
 
     #[test]
