@@ -288,7 +288,7 @@ pub struct ConfigToml {
     /// Model on the current provider for context summaries. Empty uses the upstream selection.
     pub compact_model: Option<String>,
 
-    /// Recover a failed model HTTP 400 with one compact, fork and continue cycle. Defaults to true.
+    /// Recover a model HTTP 400 reporting the 100-turn session limit with one compact, fork and continue cycle. Defaults to true.
     pub auto_recover_400: Option<bool>,
 
     /// Compact prompt used for history compaction.
@@ -395,12 +395,12 @@ pub struct ConfigToml {
     pub rollout_trace: Option<RolloutTraceToml>,
 
     /// Directory where Codex stores the SQLite state DB.
-    /// Defaults to `$CODEX_PLUS_SQLITE_HOME` when set. Otherwise uses `$CODEX_HOME`.
+    /// Defaults to `$CODEX_PLUS_SQLITE_HOME` when set. Otherwise uses `$CODEX_PLUS_HOME`.
     pub sqlite_home: Option<AbsolutePathBuf>,
 
     /// Directory for log files. Setting this value explicitly also routes the
     /// SQLite logs database here and enables the TUI text log in this directory.
-    /// When unset, log files use `$CODEX_HOME/log` and SQLite logs use `sqlite_home`.
+    /// When unset, log files use `$CODEX_PLUS_HOME/log` and SQLite logs use `sqlite_home`.
     /// Existing SQLite logs in `sqlite_home` are not migrated automatically.
     /// A managed `sqlite_home` requirement keeps SQLite logs in that required directory.
     pub log_dir: Option<AbsolutePathBuf>,

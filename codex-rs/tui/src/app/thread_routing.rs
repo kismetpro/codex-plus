@@ -2358,7 +2358,7 @@ impl App {
         match action {
             RecoveryAction::Compact => {
                 self.chat_widget.add_info_message(
-                    "Model returned HTTP 400. Compacting before forking in this workspace.".into(),
+                    "Session reached the 100-turn limit (HTTP 400). Compacting before forking in this workspace.".into(),
                     None,
                 );
                 self.chat_widget

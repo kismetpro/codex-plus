@@ -96,6 +96,7 @@ pub enum SpendLimitScope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodexErrorSubreason {
+    SessionTurnLimit,
     ModelNotInAccessibleCatalog,
     UnsupportedValue,
     RouteRateLimitExceeded,
@@ -107,7 +108,6 @@ pub struct CodexErr {
     subreason: Option<CodexErrorSubreason>,
     retry_after: Option<RetryAfter>,
     agent_context: Option<AgentErrorContext>,
-    provider_status: Option<StatusCode>,
 }
 
 enum RetryPolicy {
@@ -347,7 +347,6 @@ impl From<CodexErrorDetails> for CodexErr {
             subreason: None,
             retry_after: None,
             agent_context: None,
-            provider_status: None,
         }
     }
 }
@@ -400,7 +399,6 @@ macro_rules! codex_err_unit_constructors {
                 subreason: None,
                 retry_after: None,
                 agent_context: None,
-                provider_status: None,
             };
         )*
     };
@@ -677,28 +675,6 @@ impl CodexErr {
                 _ => None,
             },
         }
-    }
-
-    /// Retain the actual transport status when a provider error is normalized
-    /// into a semantic error also used for local validation.
-    pub fn with_provider_status(mut self, status: StatusCode) -> Self {
-        self.provider_status = Some(status);
-        self
-    }
-
-    /// Mark only rejected sampling requests, never local validation errors,
-    /// quota failures, authorization failures or policy decisions.
-    pub fn is_model_bad_request(&self) -> bool {
-        self.provider_status == Some(StatusCode::BAD_REQUEST)
-            && matches!(
-                self.details(),
-                CodexErrorDetails::InvalidRequest(_)
-                    | CodexErrorDetails::InvalidImageRequest()
-                    | CodexErrorDetails::InvalidAudioInput { .. }
-                    | CodexErrorDetails::ContextWindowExceeded
-                    | CodexErrorDetails::ModelNotFound { .. }
-                    | CodexErrorDetails::UnexpectedStatus(_)
-            )
     }
 
     pub fn http_status_code_value(&self) -> Option<u16> {

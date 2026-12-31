@@ -27,13 +27,17 @@ pub enum Action {
     Stopped,
 }
 
-pub fn model_bad_request(error: &TurnError) -> bool {
+pub fn model_session_limit(error: &TurnError) -> bool {
     matches!(
         error.codex_error_info,
         Some(CodexErrorInfo::ResponseStreamConnectionFailed {
             http_status_code: Some(400)
         })
-    )
+    ) && serde_json::from_str::<serde_json::Value>(&error.message)
+        .ok()
+        .as_ref()
+        .and_then(|body| body.get("error"))
+        .is_some_and(codex_api::is_session_turn_limit)
 }
 
 impl Recovery {
@@ -71,7 +75,7 @@ impl Recovery {
                 match self {
                     Self::Sampling(turn) if *turn == done.id => {
                         if done.status == TurnStatus::Failed
-                            && done.error.as_ref().is_some_and(model_bad_request)
+                            && done.error.as_ref().is_some_and(model_session_limit)
                         {
                             *self = Self::AwaitingCompact;
                             return Some(Action::Compact);

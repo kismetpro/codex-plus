@@ -31,7 +31,7 @@ use codex_app_server_client::InProcessClientStartArgs;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_client::model_recovery::Action as RecoveryAction;
 use codex_app_server_client::model_recovery::Recovery;
-use codex_app_server_client::model_recovery::model_bad_request;
+use codex_app_server_client::model_recovery::model_session_limit;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigWarningNotification;
 use codex_app_server_protocol::GetAuthStatusParams;
@@ -1809,7 +1809,7 @@ async fn finish_turn(
                     ) {
                         if let ServerNotification::Error(n) = &notification
                             && !n.will_retry
-                            && model_bad_request(&n.error)
+                            && model_session_limit(&n.error)
                             && !plan.state.compacting()
                         {
                             // Wait for the authoritative turn completion before acting.
@@ -1821,7 +1821,7 @@ async fn finish_turn(
                         {
                             Some(RecoveryAction::Compact) if !error_seen => {
                                 event_processor.process_warning(
-                                    "Model returned HTTP 400. Compacting before forking in this workspace.".into(),
+                                    "Session reached the 100-turn limit (HTTP 400). Compacting before forking in this workspace.".into(),
                                 );
                                 let _: ThreadCompactStartResponse = send_request_with_response(
                                     &client,

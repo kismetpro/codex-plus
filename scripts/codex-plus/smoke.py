@@ -16,6 +16,10 @@ MAIN = "gpt-5.1"
 COMPACTOR = "gpt-5-mini"
 SUMMARY = "summary-probe-771"
 ANSWER = "continuation-probe-482"
+LIMIT_MESSAGE = (
+    "GPT New: 当前会话已达 100 轮上限，请新开会话继续。上限按历史助手轮数计算，工具调用也可能增加轮数。"
+    "本次请求不计分，已有记录仍按会话质量判定。 (HTTP 400, invalid_request_error)"
+)
 
 
 class Responses(BaseHTTPRequestHandler):
@@ -37,8 +41,10 @@ class Responses(BaseHTTPRequestHandler):
         status = result if isinstance(result, int) else 200
         if status != 200:
             mime = "application/json"
-            body = json.dumps({"error": {"code": self.server.error_code,
-                                         "message": f"Simulated provider rejection {seq}"}})
+            message = self.server.error_message.replace("{seq}", str(seq))
+            body = json.dumps({"error": {"code": self.server.error_code, "message": message,
+                                         "type": "invalid_request_error"}},
+                              ensure_ascii=self.server.escape_unicode)
         else:
             mime = "text/event-stream"
             rid = f"resp_{seq}"
@@ -75,11 +81,14 @@ class Smoke(unittest.TestCase):
         self.trap = self.official / "config.toml"
         self.trap.write_text("intentionally invalid TOML")
         self.env = {"PATH": os.environ["PATH"], "HOME": str(self.home),
-                    "CODEX_HOME": str(self.official), "LANG": "C.UTF-8", "TERM": "xterm-256color"}
+                    "CODEX_HOME": str(self.official), "CODEX_SQLITE_HOME": str(self.official),
+                    "LANG": "C.UTF-8", "TERM": "xterm-256color"}
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Responses)
         self.server.requests = []
         self.server.first_input_tokens = 80
         self.server.error_code = "invalid_request_error"
+        self.server.error_message = LIMIT_MESSAGE
+        self.server.escape_unicode = False
         threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -106,8 +115,8 @@ request_max_retries = 0
 stream_max_retries = 0
 """)
 
-    def run_exec(self, success):
-        proc = subprocess.run([CLI, "exec", "--skip-git-repo-check", "--json", "probe"],
+    def run_exec(self, success, *flags):
+        proc = subprocess.run([CLI, "--strict-config", "exec", "--skip-git-repo-check", "--json", *flags, "probe"],
                               cwd=self.project, env=self.env, capture_output=True,
                               text=True, timeout=60, stdin=subprocess.DEVNULL)
         self.log = proc.stdout + proc.stderr
@@ -167,6 +176,7 @@ stream_max_retries = 0
         self.assertFalse((self.plus / "app-server-daemon").exists())
 
     def test_mid_session_recovery_stops_after_one_attempt(self):
+        self.server.error_message = "Simulated provider rejection {seq}. 当前会话已达100轮上限。"
         self.configure(["first-reply", 400, SUMMARY, 400, "after-manual"])
         self.start_tui()
         self.wait_screen("first-reply")
@@ -218,9 +228,65 @@ stream_max_retries = 0
         self.check_workspace()
         self.assertIn(ANSWER, self.log)
 
+    def test_fuzzy_message(self):
+        self.server.error_code = "another_code"
+        self.server.error_message = "当前对话轮数已达到上限（ 100 ），请开启新会话。"
+        self.server.escape_unicode = True
+        self.test_recovery()
+
+    def test_remote_compaction_override(self):
+        self.configure([400, SUMMARY, ANSWER])
+        with (self.plus / "config.toml").open("a") as f:
+            f.write('capabilities.remote_compaction = "v2"\n')
+        self.run_exec(True)
+        self.check_recovery()
+
+    def test_custom_home(self):
+        self.plus = self.home / "plus-custom"
+        self.plus.mkdir()
+        self.env["CODEX_PLUS_HOME"] = str(self.plus)
+        self.test_recovery()
+
+    def check_stopped(self):
+        self.configure([400])
+        self.run_exec(False)
+        self.assertEqual(self.models(), [MAIN], self.log)
+        self.assertEqual(len(self.ids), 1, self.log)
+        self.assertIn("turn.failed", self.log)
+
+    def test_unrelated_400(self):
+        self.server.error_message = "Bad request (HTTP 400, invalid_request_error)"
+        self.check_stopped()
+
+    def test_other_turn_limit(self):
+        self.server.error_message = "会话轮数上限为 1100 轮。"
+        self.check_stopped()
+
+    def test_token_limit(self):
+        self.server.error_message = "本轮消息的 token 上限为 100。"
+        self.check_stopped()
+
     def test_context_overflow(self):
         self.server.error_code = "context_length_exceeded"
-        self.test_recovery()
+        self.server.error_message = "Context length exceeded"
+        self.check_stopped()
+
+    def test_interactive_unrelated_400(self):
+        self.server.error_message = "Unrelated provider rejection"
+        self.configure([400, "manual-answer"])
+        self.start_tui()
+        self.wait_screen("Unrelated provider rejection")
+        self.submit("new manual input")
+        self.wait_screen("manual-answer")
+        self.assertEqual(self.models(), [MAIN, MAIN], self.log)
+        self.assertEqual(self.server.requests[1]["input"][-1]["content"][-1]["text"], "new manual input")
+        with sqlite3.connect(next(self.plus.glob("state_*.sqlite"))) as db:
+            self.assertEqual(db.execute("select count(*) from threads").fetchone()[0], 1)
+
+    def test_ephemeral(self):
+        self.configure([400])
+        self.run_exec(False, "--ephemeral")
+        self.assertEqual(self.models(), [MAIN], self.log)
 
     def test_fallback_model(self):
         self.configure([400, SUMMARY, ANSWER], override=False)

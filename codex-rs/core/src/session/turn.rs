@@ -106,6 +106,7 @@ use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::error::CodexErrorSubreason;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::error::UsageLimitReachedError;
 use codex_protocol::items::PlanItem;
@@ -1115,13 +1116,7 @@ pub(crate) async fn run_turn(
                 ) =>
             {
                 sess.track_turn_codex_error(turn_context.as_ref(), &codex_error);
-                let error = if codex_error.is_model_bad_request() {
-                    CodexErrorInfo::ResponseStreamConnectionFailed {
-                        http_status_code: Some(400),
-                    }
-                } else {
-                    CodexErrorInfo::BadRequest
-                };
+                let error = CodexErrorInfo::BadRequest;
                 sess.emit_turn_error_lifecycle(
                     turn_context.as_ref(),
                     error.clone(),
@@ -1163,7 +1158,9 @@ pub(crate) async fn run_turn(
                 let mut error_event = terminal_error_event(&e, /*message_prefix*/ None);
                 // Only mark failures of model sampling. Compaction failures and
                 // errors from local commands must never start a recovery cycle.
-                if e.is_model_bad_request() {
+                if turn_context.config.auto_recover_400
+                    && e.subreason() == Some(CodexErrorSubreason::SessionTurnLimit)
+                {
                     error_event.codex_error_info =
                         Some(CodexErrorInfo::ResponseStreamConnectionFailed {
                             http_status_code: Some(400),

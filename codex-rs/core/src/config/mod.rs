@@ -838,7 +838,7 @@ pub struct Config {
     /// Optional provider-local model for summaries, independent of the conversation model.
     pub compact_model: Option<String>,
 
-    /// Enable one automatic recovery cycle per failed user turn.
+    /// Recover once from an HTTP 400 reporting the 100-turn session limit.
     pub auto_recover_400: bool,
 
     /// Compact prompt override.
