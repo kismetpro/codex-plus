@@ -1,4 +1,5 @@
 """Exercise a compiled Codex Plus against an isolated, loopback Responses service."""
+from contextlib import closing
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,7 +12,7 @@ import threading
 import time
 import unittest
 
-CLI = Path(sys.argv.pop(1)).resolve()
+CLI = Path(sys.argv.pop(1)).absolute()
 MAIN = "gpt-5.1"
 COMPACTOR = "gpt-5-mini"
 SUMMARY = "summary-probe-771"
@@ -48,8 +49,10 @@ class Responses(BaseHTTPRequestHandler):
         else:
             mime = "text/event-stream"
             rid = f"resp_{seq}"
-            item = {"type": "message", "role": "assistant", "id": f"msg_{seq}",
-                    "content": [{"type": "output_text", "text": result}]}
+            item = result if isinstance(result, dict) else {
+                "type": "message", "role": "assistant", "id": f"msg_{seq}",
+                "content": [{"type": "output_text", "text": result}],
+            }
             tokens = self.server.first_input_tokens if seq == 1 else 80
             usage = {"input_tokens": tokens, "output_tokens": 4, "total_tokens": tokens + 4}
             events = [
@@ -137,7 +140,7 @@ stream_max_retries = 0
         self.assertEqual(inputs[-1]["content"][-1]["text"], "continue")
 
     def check_workspace(self):
-        with sqlite3.connect(next(self.plus.glob("state_*.sqlite"))) as db:
+        with closing(sqlite3.connect(next(self.plus.glob("state_*.sqlite")))) as db:
             rows = db.execute("select id, cwd from threads where archived = 0").fetchall()
         self.assertEqual(len(rows), 2, rows)
         self.assertEqual({cwd for _, cwd in rows}, {str(self.project)})
@@ -166,6 +169,18 @@ stream_max_retries = 0
         self.tmux("send-keys", "-l", message)
         time.sleep(0.3)
         self.tmux("send-keys", "Enter")
+
+    def test_code_mode_host(self):
+        # The host must execute JavaScript, even when the entry point is a symlink.
+        call = {"type": "custom_tool_call", "name": "exec", "call_id": "host-probe",
+                "input": 'text("host-result-" + (63 * 71))'}
+        self.configure([call, ANSWER])
+        self.run_exec(True, "--model", "gpt-6.3-astra")
+        self.assertEqual(len(self.server.requests), 2, self.log)
+        outputs = [item["output"] for item in self.server.requests[1]["input"]
+                   if item.get("type") == "custom_tool_call_output"
+                   and item.get("call_id") == "host-probe"]
+        self.assertIn("host-result-4473", json.dumps(outputs), self.log)
 
     def test_interactive(self):
         self.configure([400, SUMMARY, ANSWER])
@@ -280,7 +295,7 @@ stream_max_retries = 0
         self.wait_screen("manual-answer")
         self.assertEqual(self.models(), [MAIN, MAIN], self.log)
         self.assertEqual(self.server.requests[1]["input"][-1]["content"][-1]["text"], "new manual input")
-        with sqlite3.connect(next(self.plus.glob("state_*.sqlite"))) as db:
+        with closing(sqlite3.connect(next(self.plus.glob("state_*.sqlite")))) as db:
             self.assertEqual(db.execute("select count(*) from threads").fetchone()[0], 1)
 
     def test_ephemeral(self):

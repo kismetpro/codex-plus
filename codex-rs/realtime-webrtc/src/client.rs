@@ -197,6 +197,9 @@ impl VoiceHost {
     }
 
     pub async fn connect(package: &CodexPackageLayout, build_commit: &str) -> Result<Self> {
+        // Plus packages pin the native voice runtime to the verified upstream
+        // release. Its handshake uses that helper's build, not the fork's SHA.
+        let build_commit = option_env!("CODEX_PLUS_VOICE_BUILD_COMMIT").unwrap_or(build_commit);
         let root = package.package_dir.as_path().canonicalize()?;
         let name = if cfg!(windows) {
             "codex-voice-host.exe"

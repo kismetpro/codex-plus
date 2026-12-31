@@ -49,21 +49,18 @@ jobs:
             ~/.cargo/git
             codex-rs/target
           key: linux-${{ env.PROFILE }}-${{ hashFiles('codex-rs/Cargo.lock', 'codex-rs/rust-toolchain.toml') }}
-      - name: Build Codex Plus
-        working-directory: codex-rs
+      - name: Build Codex Plus and package the Linux runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/codex-plus/build-linux.sh
+      - name: Install privately and test the packaged tools on loopback
         run: |
-          cargo build --locked --profile "$PROFILE" -p codex-cli --bin codex
-          mkdir -p ../dist
-          install -m755 "target/$PROFILE/codex" ../dist/codex-plus
-      - name: Test compaction and recovery on loopback
-        run: python3 scripts/codex-plus/smoke.py dist/codex-plus
-      - name: Check executable
-        run: |
-          dist/codex-plus --version | grep codex-plus
-          dist/codex-plus --help
-          cd dist
-          sha256sum codex-plus > SHA256SUMS
-          tar -czf ../codex-plus-linux-x86_64.tar.gz codex-plus SHA256SUMS
+          HOME="$(mktemp -d "$HOME/plus-test.XXXXXXXX")"
+          export HOME
+          scripts/codex-plus/install.sh codex-plus-linux-x86_64.tar.gz
+          test "$(ls -A "$HOME/.local/bin")" = codex-plus
+          test ! -e "$HOME/.codex"
+          python3 scripts/codex-plus/smoke.py "$HOME/.local/bin/codex-plus"
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: codex-plus-linux-x86_64-${{ env.PROFILE }}

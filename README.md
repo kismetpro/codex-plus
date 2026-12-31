@@ -41,7 +41,11 @@ scripts/codex-plus/install.sh "$out/codex-plus-linux-x86_64.tar.gz"
 codex-plus --version
 ```
 
-安装脚本校验压缩包内的 SHA-256 校验和，安装到 `~/.local/bin/codex-plus`，保留已有配置。在 Linux 上需安装系统的 OpenSSL、ALSA、libcap 和 bubblewrap 等运行依赖。可以用 `python3 scripts/codex-plus/smoke.py ~/.local/bin/codex-plus` 在隔离目录复测。交互测试需要 tmux。
+安装脚本先校验完整的 SHA-256 清单，再把 `~/.local/bin/codex-plus` 指向 `~/.local/lib/codex-plus/` 下的独立版本目录。升级保留已有配置和旧版本目录，方便正在运行的会话继续使用原有组件。升级后重新启动 Plus 即可使用新版本。
+
+Actions 从本分支构建主程序、`codex-code-mode-host` 和 `codex-exec-server`。文件搜索工具 `rg`、沙箱工具 `bwrap` 和语音运行组件取自同版本的官方 Linux 发布包，下载后按 GitHub 提供的 SHA-256 校验。所有组件随 Plus 一起安装，无需安装官方 CLI。辅助程序不会写入共享的 `~/.local/bin`。Linux 上仍需系统提供 OpenSSL、ALSA 和 libcap 等运行库。
+
+可运行 `python3 scripts/codex-plus/smoke.py ~/.local/bin/codex-plus` 在临时目录复测。测试只连接本机临时模拟服务，使用独立的测试配置。交互测试需要 tmux。
 
 ## 跟进上游
 
