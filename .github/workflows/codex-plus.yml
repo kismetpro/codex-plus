@@ -1,0 +1,70 @@
+name: Codex Plus
+on:
+  push:
+    branches: [plus]
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Cargo build profile
+        type: choice
+        options: [dev-small, release]
+        default: dev-small
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      PROFILE: ${{ inputs.profile || 'dev-small' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Prepare Linux build
+        working-directory: codex-rs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libcap-dev libasound2-dev libssl-dev pkg-config protobuf-compiler bubblewrap
+          rustup show active-toolchain
+          # Release tags bump the workspace version while keeping 0.0.0 in Cargo.lock.
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          sed -i "s/^version = \"0.0.0\"$/version = \"$version\"/" Cargo.lock
+          df -h .
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-gnu
+      - name: Stage verified V8 source
+        run: python3 .github/scripts/prebuilt_v8_source.py
+      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            codex-rs/target
+          key: linux-${{ env.PROFILE }}-${{ hashFiles('codex-rs/Cargo.lock', 'codex-rs/rust-toolchain.toml') }}
+      - name: Build Codex Plus
+        working-directory: codex-rs
+        run: |
+          cargo build --locked --profile "$PROFILE" -p codex-cli --bin codex
+          mkdir -p ../dist
+          install -m755 "target/$PROFILE/codex" ../dist/codex-plus
+      - name: Check executable
+        run: |
+          dist/codex-plus --version | grep codex-plus
+          dist/codex-plus --help
+          cd dist
+          sha256sum codex-plus > SHA256SUMS
+          tar -czf ../codex-plus-linux-x86_64.tar.gz codex-plus SHA256SUMS
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: codex-plus-linux-x86_64-${{ env.PROFILE }}
+          path: codex-plus-linux-x86_64.tar.gz
+          compression-level: 0
+          if-no-files-found: error

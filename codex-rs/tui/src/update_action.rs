@@ -81,7 +81,8 @@ impl UpdateAction {
 
 #[cfg(not(debug_assertions))]
 pub fn get_update_action() -> Option<UpdateAction> {
-    UpdateAction::from_install_context(InstallContext::current())
+    // Plus is distributed by its own workflow. Never run an upstream installer.
+    None
 }
 
 #[cfg(test)]
