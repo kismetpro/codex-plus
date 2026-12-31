@@ -110,6 +110,8 @@ class Smoke(unittest.TestCase):
 model = "{MAIN}"
 model_provider = "mock"
 check_for_update_on_startup = false
+# Avoid a background marketplace Git checkout racing temporary home cleanup.
+features.plugins = false
 compact_prompt = "Write summary-probe now."
 {model}
 {extra}
