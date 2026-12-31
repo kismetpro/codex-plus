@@ -2008,6 +2008,18 @@ async fn discover_project_layers(
     let codex_home_abs = AbsolutePathBuf::from_absolute_path(codex_home)?;
     let codex_home_normalized =
         normalize_path(codex_home_abs.as_path()).unwrap_or_else(|_| codex_home_abs.to_path_buf());
+    // When launched at ~, the official user config must never become a trusted
+    // project layer. Also exclude symlinks to either official home.
+    let official_homes = [
+        AbsolutePathBufGuard::home_directory().map(|home| home.join(".codex")),
+        std::env::var_os("CODEX_HOME")
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|home| normalize_path(&home).unwrap_or(home))
+    .collect::<Vec<_>>();
     let mut dirs = cwd
         .ancestors()
         .scan(false, |done, a| {
@@ -2043,7 +2055,10 @@ async fn discover_project_layers(
         let hooks_config_folder_override = trust_context.root_checkout_hooks_folder_for_dir(&dir);
         let dot_codex_normalized =
             normalize_path(dot_codex_abs.as_path()).unwrap_or_else(|_| dot_codex_abs.to_path_buf());
-        if dot_codex_abs == codex_home_abs || dot_codex_normalized == codex_home_normalized {
+        if dot_codex_abs == codex_home_abs
+            || dot_codex_normalized == codex_home_normalized
+            || official_homes.contains(&dot_codex_normalized)
+        {
             continue;
         }
         let config_file = dot_codex_abs.join(CONFIG_TOML_FILE);

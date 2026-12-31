@@ -181,10 +181,7 @@ enum Subcommand {
     /// Generate shell completion scripts.
     Completion(CompletionCommand),
 
-    /// Update Codex to the latest version.
-    ///
-    /// If automatic updates are enabled, this also updates the managed background
-    /// server. Restarting the server may interrupt active or queued work.
+    /// Show where to download Codex Plus updates.
     Update,
 
     /// Diagnose local Codex installation, config, auth, and runtime health.
@@ -524,13 +521,13 @@ struct LoginCommand {
 
     #[arg(
         long = "with-api-key",
-        help = "Read the API key from stdin (e.g. `printenv OPENAI_API_KEY | codex login --with-api-key`)"
+        help = "Read the API key from stdin (e.g. `printenv OPENAI_API_KEY | codex-plus login --with-api-key`)"
     )]
     with_api_key: bool,
 
     #[arg(
         long = "with-access-token",
-        help = "Read the access token from stdin (e.g. `printenv CODEX_ACCESS_TOKEN | codex login --with-access-token`)"
+        help = "Read the access token from stdin (e.g. `printenv CODEX_ACCESS_TOKEN | codex-plus login --with-access-token`)"
     )]
     with_access_token: bool,
 
@@ -1222,7 +1219,9 @@ async fn dispatch_cli(
             );
             if open_agents_overview {
                 if interactive.prompt.is_some() || !interactive.images.is_empty() {
-                    anyhow::bail!("`codex agents` does not accept an initial prompt or images");
+                    anyhow::bail!(
+                        "`codex-plus agents` does not accept an initial prompt or images"
+                    );
                 }
                 if root_remote.is_some()
                     && (interactive.oss
@@ -1240,7 +1239,7 @@ async fn dispatch_cli(
                             }))
                 {
                     anyhow::bail!(
-                        "`codex agents` cannot apply local provider or additional-directory overrides to a remote server"
+                        "`codex-plus agents` cannot apply local provider or additional-directory overrides to a remote server"
                     );
                 }
                 interactive.agents_overview = true;
@@ -1296,7 +1295,7 @@ async fn dispatch_cli(
                 && let Some(exec_endpoint) = &exec_cli.remote
                 && root_endpoint != exec_endpoint
             {
-                anyhow::bail!("`codex exec` received conflicting remote server endpoints");
+                anyhow::bail!("`codex-plus exec` received conflicting remote server endpoints");
             }
             exec_cli.remote = exec_cli.remote.or(root_remote);
             exec_cli.remote_auth_token_env = exec_cli
@@ -1847,7 +1846,7 @@ async fn dispatch_cli(
                         .await;
                     } else if login_cli.api_key.is_some() {
                         eprintln!(
-                            "The --api-key flag is no longer supported. Pipe the key instead, e.g. `printenv OPENAI_API_KEY | codex login --with-api-key`."
+                            "The --api-key flag is no longer supported. Pipe the key instead, e.g. `printenv OPENAI_API_KEY | codex-plus login --with-api-key`."
                         );
                         std::process::exit(1);
                     } else if login_cli.with_api_key {
@@ -2128,7 +2127,7 @@ fn profile_v2_for_subcommand<'a>(
             subcommand: DebugSubcommand::PromptInput(_),
         }) => Ok(Some(profile_v2)),
         _ => anyhow::bail!(
-            "--profile only applies to runtime commands, `codex mcp`, and `codex migrate-nfs-db`: `codex`, `codex exec`, `codex review`, `codex-plus resume`, `codex queue`, `codex archive`, `codex delete`, `codex unarchive`, `codex-plus fork`, `codex mcp`, `codex migrate-nfs-db`, `codex sandbox`, and `codex debug prompt-input`."
+            "--profile only applies to runtime commands, `codex-plus mcp`, and `codex-plus migrate-nfs-db`: `codex-plus`, `codex-plus exec`, `codex-plus review`, `codex-plus resume`, `codex-plus queue`, `codex-plus archive`, `codex-plus delete`, `codex-plus unarchive`, `codex-plus fork`, `codex-plus mcp`, `codex-plus migrate-nfs-db`, `codex-plus sandbox`, and `codex-plus debug prompt-input`."
         ),
     }
 }
@@ -2458,7 +2457,7 @@ fn reject_unsupported_worktree_for_subcommand(
         Some(Subcommand::Exec(command)) => match &command.command {
             None | Some(ExecCommand::Fork(_)) => Ok(()),
             Some(ExecCommand::Resume(_)) => anyhow::bail!(
-                "`--worktree` cannot resume an existing session; use `codex exec fork --worktree`"
+                "`--worktree` cannot resume an existing session; use `codex-plus exec fork --worktree`"
             ),
             Some(ExecCommand::Review(_)) => {
                 anyhow::bail!("`--worktree` is not supported for code review")
@@ -2466,7 +2465,7 @@ fn reject_unsupported_worktree_for_subcommand(
         },
         _ => {
             anyhow::bail!(
-                "`--worktree` supports new interactive sessions, `codex-plus fork`, `codex exec`, and `codex exec fork`"
+                "`--worktree` supports new interactive sessions, `codex-plus fork`, `codex-plus exec`, and `codex-plus exec fork`"
             )
         }
     }
@@ -3361,7 +3360,7 @@ enabled = true
             let help = help_from_args(args);
             assert!(!help.contains("--not-so-yolo"), "{help}");
             assert_eq!(help.contains("initial conversation"), interactive, "{help}");
-            assert_eq!(help.contains("codex agents"), interactive, "{help}");
+            assert_eq!(help.contains("codex-plus agents"), interactive, "{help}");
         }
     }
 

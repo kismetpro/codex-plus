@@ -1,3 +1,63 @@
+# Codex Plus
+
+[![Linux 构建和测试](https://github.com/kismetpro/codex-plus/actions/workflows/codex-plus.yml/badge.svg?branch=plus)](https://github.com/kismetpro/codex-plus/actions/workflows/codex-plus.yml)
+
+Codex Plus 是基于 [OpenAI Codex CLI 0.180.0](https://github.com/openai/codex/releases/tag/rust-v0.180.0) 的独立社区分支。定制代码在 `plus`，`main` 保留给上游。本机交互界面使用内置服务，命令、用户配置、登录和历史记录与官方 CLI 分开。项目里的 `AGENTS.md` 和受信任的项目配置仍按上游规则读取。
+
+| 用途 | Codex Plus | 官方 Codex |
+| --- | --- | --- |
+| 启动 | `codex-plus` | `codex` |
+| 用户目录 | `~/.codex-plus` | `~/.codex` |
+| 自定义用户目录 | `CODEX_PLUS_HOME` | `CODEX_HOME` |
+| 自定义数据库目录 | `CODEX_PLUS_SQLITE_HOME` | `CODEX_SQLITE_HOME` |
+
+## 配置与使用
+
+首次安装会创建 [配置示例](scripts/codex-plus/config.example.toml)。可运行 `codex-plus login`，也可以在 `~/.codex-plus/config.toml` 配置自己的模型服务。在第一个 TOML 表头之前设置以下选项。
+
+```toml
+# 取消注释并换成当前服务支持的模型 ID
+# compact_model = "gpt-5-mini"
+auto_recover_400 = true
+check_for_update_on_startup = false
+```
+
+- `compact_model` 接受同一服务上的模型 ID。指定后，手动 `/compact` 和自动摘要通过 Responses 请求生成文本摘要，下一轮继续使用原来的对话模型。请为摘要模型选择足够大的上下文窗口。省略或留空时沿用上游的压缩策略。实验性的 token budget 重置不产生摘要请求。
+- `auto_recover_400` 默认开启。当前本地交互会话或本地 `codex-plus exec` 的模型请求以 HTTP 400 失败后，Plus 会压缩上下文，确认压缩成功，在当前工作区创建新会话，再发送一次 `continue`。不创建新 Git 工作树。原会话保留，可以用 `codex-plus resume` 打开。
+- 若压缩或分支失败、操作被中断，或者自动续发再次失败，Plus 会停下并保留错误。用户下一次主动发言可以再次触发恢复。恢复会额外调用模型，已执行的工具可能再次运行。希望自行判断时，将开关设为 `false`。
+- 本地输入校验、工具输出、策略拒绝、非 400 错误、临时会话及后台代理不会触发自动分支。远程服务由服务端决定压缩行为。
+
+## 从 GitHub Actions 安装或升级
+
+从 [Codex Plus 的 Actions 页面](https://github.com/kismetpro/codex-plus/actions/workflows/codex-plus.yml) 选择成功的运行记录。推送到 `plus` 自动运行 Linux x86_64 开发构建和本地模拟测试，也可手动选择 `release`。以下命令从本仓库根目录运行，使用已登录的 GitHub CLI 下载最新成功的开发构建。
+
+```bash
+repo=kismetpro/codex-plus
+run_id=$(gh run list --repo "$repo" --workflow codex-plus.yml --branch plus --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+out=$(mktemp -d)
+gh run download "$run_id" --repo "$repo" --name codex-plus-linux-x86_64-dev-small --dir "$out"
+scripts/codex-plus/install.sh "$out/codex-plus-linux-x86_64.tar.gz"
+codex-plus --version
+```
+
+安装脚本校验压缩包内的 SHA-256 校验和，安装到 `~/.local/bin/codex-plus`，保留已有配置。在 Linux 上需安装系统的 OpenSSL、ALSA、libcap 和 bubblewrap 等运行依赖。可以用 `python3 scripts/codex-plus/smoke.py ~/.local/bin/codex-plus` 在隔离目录复测。交互测试需要 tmux。
+
+## 跟进上游
+
+在干净的工作区运行以下命令，脚本只合并最新稳定标签，不自动提交或推送。也可传入指定标签。标签与上游开发分支可能分叉，升级时请检查版本号和冲突。
+
+```bash
+git switch plus
+scripts/codex-plus/sync-upstream.sh
+git status
+```
+
+如果有新的合并，检查变更并处理冲突后，提交并推送到 `origin/plus`。需要取消正在进行的合并时使用 `git merge --abort`。下方保留上游说明，其中的安装命令安装官方版本。
+
+---
+
+## 上游 README
+
 <p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
 <p align="center">
   <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />

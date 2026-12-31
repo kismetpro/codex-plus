@@ -222,9 +222,9 @@ enum InitialOperation {
 
 enum StdinPromptBehavior {
     /// Read stdin only when there is no positional prompt, which is the legacy
-    /// `codex exec` behavior for `codex exec` with piped input.
+    /// `codex-plus exec` behavior for `codex-plus exec` with piped input.
     RequiredIfPiped,
-    /// Always treat stdin as the prompt, used for the explicit `codex exec -`
+    /// Always treat stdin as the prompt, used for the explicit `codex-plus exec -`
     /// sentinel and similar forced-stdin call sites.
     Forced,
     /// If stdin is piped alongside a positional prompt, treat stdin as
@@ -325,7 +325,10 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
         );
     }
     if let Err(err) = set_default_originator("codex_exec".to_string()) {
-        tracing::warn!(?err, "Failed to set codex exec originator override {err:?}");
+        tracing::warn!(
+            ?err,
+            "Failed to set codex-plus exec originator override {err:?}"
+        );
     }
 
     let Cli {
@@ -357,13 +360,15 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
     } = cli;
     if output_schema_path.is_some() && matches!(command, Some(ExecCommand::Review(_))) {
         anyhow::bail!(
-            "--output-schema is not supported with `codex exec review`. Use `codex exec --output-schema` with a review prompt instead."
+            "--output-schema is not supported with `codex-plus exec review`. Use `codex-plus exec --output-schema` with a review prompt instead."
         );
     }
     if cyber_access_program.is_some() {
         match command.as_ref() {
             Some(ExecCommand::Review(_)) => {
-                anyhow::bail!("--cyber-access-program is not supported with `codex exec review`");
+                anyhow::bail!(
+                    "--cyber-access-program is not supported with `codex-plus exec review`"
+                );
             }
             Some(ExecCommand::Fork(args)) if args.prompt.is_none() && prompt.is_none() => {
                 anyhow::bail!("Forking with --cyber-access-program requires a prompt");
@@ -401,10 +406,10 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
         }
         match command.as_ref() {
             Some(ExecCommand::Resume(_)) => {
-                anyhow::bail!("--worktree is not supported with `codex exec resume`");
+                anyhow::bail!("--worktree is not supported with `codex-plus exec resume`");
             }
             Some(ExecCommand::Review(_)) => {
-                anyhow::bail!("--worktree is not supported with `codex exec review`");
+                anyhow::bail!("--worktree is not supported with `codex-plus exec review`");
             }
             Some(ExecCommand::Fork(_)) | None => {}
         }
@@ -744,7 +749,7 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
         })
     {
         eprintln!(
-            "warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow project configuration and MCP servers for this and future chats in the project, including MCP commands outside the sandbox. Explicitly untrusted projects must have their trust setting updated first."
+            "warning: Untrusted project-local configuration is disabled. Run `codex-plus exec --trust` to allow project configuration and MCP servers for this and future chats in the project, including MCP commands outside the sandbox. Explicitly untrusted projects must have their trust setting updated first."
         );
     }
     let daybreak_override = cli_kv_overrides
@@ -1206,7 +1211,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         && status.requires_openai_auth == Some(true)
         && status.auth_method.is_none()
     {
-        let message = "Not logged in. Run `codex login` or set CODEX_API_KEY.";
+        let message = "Not logged in. Run `codex-plus login` or set CODEX_API_KEY.";
         if let Some(worktree) = &managed_worktree
             && let Err(err) = worktree
                 .manager

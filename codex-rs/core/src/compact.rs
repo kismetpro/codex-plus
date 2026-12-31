@@ -982,6 +982,15 @@ async fn drain_to_completed(
                 ..
             }) => {
                 if !matches!(phase, CompactionPhase::PostTurn) {
+                    // Without a fresh summary the history lookup would reuse a
+                    // previous assistant reply and fork an incomplete context.
+                    if get_last_assistant_message_from_turn(output.iter())
+                        .is_none_or(|summary| summary.trim().is_empty())
+                    {
+                        return Err(CodexErr::Fatal(
+                            "Compaction completed without an assistant summary".to_string(),
+                        ));
+                    }
                     for item in std::mem::take(&mut output) {
                         sess.record_annotated_conversation_items(
                             turn_context,

@@ -78,6 +78,11 @@ pub(super) async fn run_main_inner(
             "--include-non-interactive is not supported with --cloud",
         ));
     }
+    // An upstream managed daemon lacks the Plus configuration and 400 handling.
+    // Keep explicitly addressed remote sessions under the caller's control.
+    if explicit_remote_endpoint.is_none() && !cli.cloud.enabled {
+        cli.no_daemon = true;
+    }
     if cli.no_daemon && explicit_remote_endpoint.is_some() {
         return Err(std::io::Error::other(
             "--no-daemon cannot be used with --remote.",
@@ -109,7 +114,7 @@ pub(super) async fn run_main_inner(
         }
         if cli.fork_picker || cli.fork_last {
             return Err(std::io::Error::other(
-                "`codex fork --worktree` requires an explicit session ID",
+                "`codex-plus fork --worktree` requires an explicit session ID",
             ));
         }
     }
