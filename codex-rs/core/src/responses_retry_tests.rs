@@ -11,6 +11,7 @@ use codex_analytics::CompactionPhase;
 use codex_async_utils::OrCancelExt;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::RetryLimitReachedError;
 use codex_protocol::error::UnexpectedResponseError;
 use http::StatusCode;
@@ -153,9 +154,9 @@ async fn compaction_does_not_retry_explicit_stop_controls() {
         CodexErr::TurnAborted,
         CodexErr::Interrupted,
         CodexErr::SessionBudgetExceeded,
-        CodexErr::InferenceHookDenied {
+        CodexErr::new(CodexErrorDetails::InferenceHookDenied {
             message: "stop requested by hook".into(),
-        },
+        }),
         CodexErr::UsageAccountingFailed("unsettled request".into()),
     ] {
         let mut state = ResponsesStreamRetryState::default();

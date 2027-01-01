@@ -355,9 +355,15 @@ fn log_retry(
     delay: Duration,
 ) {
     let error_kind: &'static str = CodexErrKind::from(err).into();
+    let phase = match request {
+        ResponsesStreamRequest::Sampling => None,
+        ResponsesStreamRequest::LocalCompaction(phase)
+        | ResponsesStreamRequest::RemoteCompactionV2(phase) => Some(phase),
+    };
     warn!(
         turn_id = %turn_context.sub_id,
         ?request,
+        ?phase,
         retries,
         max_retries,
         ?delay,
