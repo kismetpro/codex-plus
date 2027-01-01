@@ -1903,7 +1903,10 @@ async fn finish_turn(
                             _ => {}
                         }
                         if plan.state.compacting()
-                            && !matches!(notification, ServerNotification::Error(_))
+                            && !matches!(
+                                notification,
+                                ServerNotification::Error(_) | ServerNotification::Warning(_)
+                            )
                         {
                             continue;
                         }
