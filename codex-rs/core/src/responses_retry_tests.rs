@@ -1,5 +1,6 @@
 use super::ResponsesStreamRequest;
 use super::ResponsesStreamRetryState;
+use super::compaction_retry_delay;
 use super::handle_response_stream_error;
 use super::log_retry;
 use super::should_report_first_websocket_retry;
@@ -7,6 +8,7 @@ use crate::realtime_history::RealtimeHistoryState;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
 use codex_analytics::CompactionPhase;
+use codex_async_utils::OrCancelExt;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::RetryLimitReachedError;
@@ -17,6 +19,184 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing_test::internal::MockWriter;
+
+#[test]
+fn compaction_backoff_is_exponential_and_capped() {
+    let delays = (1..=10).map(compaction_retry_delay).collect::<Vec<_>>();
+    assert_eq!(
+        delays,
+        [1, 2, 4, 8, 16, 30, 30, 30, 30, 30].map(Duration::from_secs)
+    );
+    assert_eq!(compaction_retry_delay(u64::MAX), Duration::from_secs(30));
+}
+
+#[test_case::test_case(ResponsesStreamRequest::LocalCompaction(CompactionPhase::PreTurn); "local pre turn")]
+#[test_case::test_case(ResponsesStreamRequest::LocalCompaction(CompactionPhase::MidTurn); "local mid turn")]
+#[test_case::test_case(ResponsesStreamRequest::LocalCompaction(CompactionPhase::StandaloneTurn); "local standalone")]
+#[test_case::test_case(ResponsesStreamRequest::LocalCompaction(CompactionPhase::PostTurn); "local post turn")]
+#[test_case::test_case(ResponsesStreamRequest::RemoteCompactionV2(CompactionPhase::PreTurn); "remote pre turn")]
+#[test_case::test_case(ResponsesStreamRequest::RemoteCompactionV2(CompactionPhase::MidTurn); "remote mid turn")]
+#[test_case::test_case(ResponsesStreamRequest::RemoteCompactionV2(CompactionPhase::StandaloneTurn); "remote standalone")]
+#[test_case::test_case(ResponsesStreamRequest::RemoteCompactionV2(CompactionPhase::PostTurn); "remote post turn")]
+#[tokio::test]
+async fn compaction_errors_stop_after_ten_retries(request: ResponsesStreamRequest) {
+    let (session, turn) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let mut client = session.services.model_client.new_session();
+    let mut state = ResponsesStreamRetryState::default();
+    tokio::time::pause();
+    for attempt in 1..=11 {
+        let before = Instant::now();
+        let result = handle_response_stream_error(
+            &mut state,
+            CodexErr::InvalidRequest(format!("failure-{attempt}")).with_http_400(),
+            &mut client,
+            &session,
+            &step,
+            request,
+        )
+        .await;
+        if attempt <= 10 {
+            result.expect("compaction failure should retry");
+            assert_eq!(state.retries, attempt);
+            assert!(Instant::now() - before >= compaction_retry_delay(attempt));
+        } else {
+            let error = result.expect_err("eleventh failed attempt must stop");
+            assert_eq!(error.to_string(), "failure-11");
+            assert!(error.is_http_400());
+            assert_eq!(state.retries, 10);
+            assert_eq!(Instant::now(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn compaction_retries_provider_errors_and_invalid_summaries() {
+    let (session, turn) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let mut client = session.services.model_client.new_session();
+    tokio::time::pause();
+    for error in [
+        CodexErr::InvalidRequest("provider HTTP 400".into()),
+        CodexErr::InternalServerError,
+        CodexErr::ServerOverloaded,
+        CodexErr::QuotaExceeded,
+        CodexErr::Stream("stream interrupted".into()),
+        CodexErr::Fatal("Compaction completed without an assistant summary".into()),
+    ] {
+        let mut state = ResponsesStreamRetryState::default();
+        handle_response_stream_error(
+            &mut state,
+            error,
+            &mut client,
+            &session,
+            &step,
+            ResponsesStreamRequest::LocalCompaction(CompactionPhase::StandaloneTurn),
+        )
+        .await
+        .expect("each compaction starts with a fresh retry budget");
+        assert_eq!(state.retries, 1);
+    }
+}
+
+#[tokio::test]
+async fn compaction_backoff_respects_server_deadlines() {
+    let (session, turn) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let mut client = session.services.model_client.new_session();
+    let mut state = ResponsesStreamRetryState::default();
+    tokio::time::pause();
+    let advice = RetryAfter::from_delay(Duration::from_secs(12)).expect("retry deadline");
+    handle_response_stream_error(
+        &mut state,
+        CodexErr::ServerOverloaded.with_retry_after(advice),
+        &mut client,
+        &session,
+        &step,
+        ResponsesStreamRequest::LocalCompaction(CompactionPhase::PreTurn),
+    )
+    .await
+    .expect("retry after the provider deadline");
+    assert!(Instant::now() >= advice.deadline());
+    assert_eq!(state.retries, 1);
+}
+
+#[tokio::test]
+async fn compaction_backoff_can_be_cancelled() {
+    let (session, turn) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let mut client = session.services.model_client.new_session();
+    let mut state = ResponsesStreamRetryState::default();
+    tokio::time::pause();
+    let retry = handle_response_stream_error(
+        &mut state,
+        CodexErr::InvalidRequest("provider rejection".into()),
+        &mut client,
+        &session,
+        &step,
+        ResponsesStreamRequest::LocalCompaction(CompactionPhase::StandaloneTurn),
+    )
+    .or_cancel(&step.turn_cancellation);
+    tokio::pin!(retry);
+    assert!(futures::poll!(&mut retry).is_pending());
+    step.turn_cancellation.cancel();
+    assert!(retry.await.is_err());
+}
+
+#[tokio::test]
+async fn compaction_does_not_retry_explicit_stop_controls() {
+    let (session, turn) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let mut client = session.services.model_client.new_session();
+    tokio::time::pause();
+    for error in [
+        CodexErr::TurnAborted,
+        CodexErr::Interrupted,
+        CodexErr::SessionBudgetExceeded,
+        CodexErr::InferenceHookDenied {
+            message: "stop requested by hook".into(),
+        },
+        CodexErr::UsageAccountingFailed("unsettled request".into()),
+    ] {
+        let mut state = ResponsesStreamRetryState::default();
+        let before = Instant::now();
+        assert!(
+            handle_response_stream_error(
+                &mut state,
+                error,
+                &mut client,
+                &session,
+                &step,
+                ResponsesStreamRequest::LocalCompaction(CompactionPhase::PreTurn),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(state.retries, 0);
+        assert_eq!(Instant::now(), before);
+    }
+}
+
+#[tokio::test]
+async fn sampling_invalid_requests_remain_terminal() {
+    let (session, turn) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let mut client = session.services.model_client.new_session();
+    let mut state = ResponsesStreamRetryState::default();
+    assert!(
+        handle_response_stream_error(
+            &mut state,
+            CodexErr::InvalidRequest("provider rejection".into()),
+            &mut client,
+            &session,
+            &step,
+            ResponsesStreamRequest::Sampling,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(state.retries, 0);
+}
 
 // Debug builds also notify on short reconnects. Exercise the release decision directly.
 #[tokio::test(start_paused = true)]

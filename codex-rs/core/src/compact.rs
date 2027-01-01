@@ -409,20 +409,18 @@ async fn run_compact_task_inner_impl(
             Ok(response) => {
                 break response;
             }
-            Err(e) if matches!(e.details(), CodexErrorDetails::ContextWindowExceeded) => {
-                if turn_input_len > 1 {
-                    // Trim from the beginning to preserve cache (prefix-based) and keep recent messages intact.
-                    error!(
-                        "Context window exceeded while compacting; removing oldest history item. Error: {e}"
-                    );
-                    history.remove_first_item();
-                    retry_state = ResponsesStreamRetryState::default();
-                    continue;
-                }
-                sess.set_total_tokens_full(turn_context.as_ref()).await;
-                return Err(e);
-            }
             Err(e) => {
+                if matches!(e.details(), CodexErrorDetails::ContextWindowExceeded) {
+                    if turn_input_len > 1 {
+                        // Trim only the request copy. All errors share the finite retry budget.
+                        error!(
+                            "Context window exceeded while compacting; removing oldest history item. Error: {e}"
+                        );
+                        history.remove_first_item();
+                    } else {
+                        sess.set_total_tokens_full(turn_context.as_ref()).await;
+                    }
+                }
                 handle_response_stream_error(
                     &mut retry_state,
                     e,

@@ -73,6 +73,8 @@ class Responses(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
+        if status != 200 and self.server.retry_after is not None:
+            self.send_header("Retry-After", str(self.server.retry_after))
         self.end_headers()
         self.wfile.write(data)
 
@@ -99,6 +101,7 @@ class Smoke(unittest.TestCase):
         self.server.error_code = "invalid_request_error"
         self.server.error_message = LIMIT_MESSAGE
         self.server.escape_unicode = False
+        self.server.retry_after = None
         threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -130,7 +133,7 @@ stream_max_retries = 0
     def run_exec(self, success, *flags):
         proc = subprocess.run([CLI, "--strict-config", "exec", "--skip-git-repo-check", "--json", *flags, "probe"],
                               cwd=self.project, env=self.env, capture_output=True,
-                              text=True, timeout=90, stdin=subprocess.DEVNULL)
+                              text=True, timeout=300, stdin=subprocess.DEVNULL)
         self.log = proc.stdout + proc.stderr
         self.assertEqual(proc.returncode == 0, success, self.log)
         events = [json.loads(line) for line in proc.stdout.splitlines()]
@@ -160,7 +163,7 @@ stream_max_retries = 0
                               text=True, timeout=10).stdout
 
     def wait_screen(self, expected):
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
             self.log = self.tmux("capture-pane", "-p", "-S", "-100")
             if expected in self.log:
@@ -338,9 +341,11 @@ stream_max_retries = 0
         self.test_success()
 
     def test_empty_summary(self):
-        self.configure([400, " "])
+        self.configure([400] + [" "] * 11 + ["must-not-be-sent"])
         self.run_exec(False)
-        self.assertEqual(self.models(), [MAIN, COMPACTOR], self.log)
+        self.assertEqual(self.models(), [MAIN] + [COMPACTOR] * 11, self.log)
+        self.assertIn("Context compaction failed after 10 retries (11 attempts)", self.log)
+        self.assertEqual(self.server.replies, ["must-not-be-sent"])
         self.assertEqual(len(self.ids), 1)
 
     def test_recovery(self):
@@ -430,16 +435,90 @@ stream_max_retries = 0
         self.assertEqual(self.models(), [MAIN, MAIN, MAIN], self.log)
 
     def test_compact_failure(self):
-        self.configure([400, 400])
+        self.configure([400] + [400] * 11 + ["must-not-be-sent"])
         self.run_exec(False)
-        self.assertEqual(self.models(), [MAIN, COMPACTOR], self.log)
+        self.assertEqual(self.models(), [MAIN] + [COMPACTOR] * 11, self.log)
+        self.assertIn("Context compaction failed after 10 retries (11 attempts)", self.log)
+        self.assertEqual(self.server.replies, ["must-not-be-sent"])
         self.assertEqual(len(self.ids), 1)
+        self.check_workspace(1)
 
     def test_continuation_failure(self):
-        self.configure([400, SUMMARY, 400, 400])
+        self.configure([400, SUMMARY, 400] + [400] * 11 + ["must-not-be-sent"])
         self.run_exec(False)
-        self.assertEqual(self.models(), [MAIN, COMPACTOR, MAIN, COMPACTOR], self.log)
+        self.assertEqual(self.models(), [MAIN, COMPACTOR, MAIN] + [COMPACTOR] * 11, self.log)
+        self.assertIn("Context compaction failed after 10 retries (11 attempts)", self.log)
+        self.assertEqual(self.server.replies, ["must-not-be-sent"])
         self.assertEqual(len(self.ids), 2)
+        self.check_workspace(2)
+
+    def test_compaction_recovers_after_provider_errors(self):
+        self.configure([400, 400, 500, 429, SUMMARY, ANSWER])
+        self.run_exec(True)
+        self.assertEqual(self.models(), [MAIN] + [COMPACTOR] * 4 + [MAIN], self.log)
+        self.assertEqual(len(set(self.ids)), 2, self.log)
+        self.assertIn("Retrying 3/10", self.log)
+        self.assertEqual(self.server.requests[-1]["input"][-1]["content"][-1]["text"], "continue")
+        self.check_workspace()
+
+    def test_compaction_retries_empty_summary_then_recovers(self):
+        self.configure([400, " ", SUMMARY, ANSWER])
+        self.run_exec(True)
+        self.assertEqual(self.models(), [MAIN, COMPACTOR, COMPACTOR, MAIN], self.log)
+        self.assertIn("Retrying 1/10", self.log)
+        self.assertEqual(len(set(self.ids)), 2, self.log)
+        self.check_workspace()
+
+    def test_interactive_compaction_retries(self):
+        self.configure([400, 500, 400, SUMMARY, ANSWER])
+        self.start_tui()
+        self.wait_screen(ANSWER)
+        self.assertEqual(self.models(), [MAIN, COMPACTOR, COMPACTOR, COMPACTOR, MAIN], self.log)
+        self.assertEqual(self.server.requests[-1]["input"][-1]["content"][-1]["text"], "continue")
+        self.check_workspace()
+
+    def test_automatic_compaction_retries(self):
+        self.server.first_input_tokens = 140_000
+        self.configure(["first-reply", 400, 500, SUMMARY, ANSWER],
+                       extra="model_auto_compact_token_limit = 100000")
+        self.start_tui()
+        self.wait_screen("first-reply")
+        self.submit("follow-up")
+        self.wait_screen(ANSWER)
+        self.assertEqual(self.models(), [MAIN, COMPACTOR, COMPACTOR, COMPACTOR, MAIN], self.log)
+        self.check_workspace(1)
+
+    def test_manual_compaction_retries(self):
+        self.configure(["first-reply", 400, 500, SUMMARY, ANSWER])
+        self.start_tui()
+        self.wait_screen("first-reply")
+        self.submit("/compact")
+        self.wait_screen("Context compacted")
+        self.submit("follow-up")
+        self.wait_screen(ANSWER)
+        self.assertEqual(self.models(), [MAIN, COMPACTOR, COMPACTOR, COMPACTOR, MAIN], self.log)
+        self.check_workspace(1)
+
+    def test_compaction_retry_budget_resets_for_next_recovery(self):
+        self.configure([400, 400, SUMMARY, Progress("step-one"),
+                        400, 400, "summary-next", ANSWER])
+        self.run_exec(True)
+        self.assertEqual(self.models(), [MAIN, COMPACTOR, COMPACTOR, MAIN] * 2, self.log)
+        self.assertEqual(self.log.count("Retrying 1/10"), 2, self.log)
+        self.assertNotIn("Retrying 2/10", self.log)
+        self.assertEqual(len(set(self.ids)), 3, self.log)
+        self.check_workspace(3)
+
+    def test_interactive_compaction_retry_can_be_interrupted(self):
+        self.server.retry_after = 2
+        self.configure([400, 400, SUMMARY, ANSWER])
+        self.start_tui()
+        self.wait_screen("Retrying 1/10")
+        self.tmux("send-keys", "Escape")
+        time.sleep(3)
+        self.assertEqual(self.models(), [MAIN, COMPACTOR], self.log)
+        self.assertEqual(self.server.replies, [SUMMARY, ANSWER])
+        self.check_workspace(1)
 
     def test_disabled(self):
         self.configure([400], extra="auto_recover_400 = false")

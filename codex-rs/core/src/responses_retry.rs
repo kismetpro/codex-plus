@@ -1,5 +1,5 @@
 //! Shared retry and transport fallback decisions for Responses requests.
-//! Required compaction shares sampling's retry policy. Optional post-turn work stays bounded.
+//! Compaction has its own finite retry budget, including provider rejections and invalid summaries.
 //! Content-filter guidance is recorded for sampling requests before retry decisions.
 //! Server advice controls timing without extending configured retry limits.
 
@@ -32,7 +32,9 @@ use tracing::warn;
 const LONG_RETRY_WAIT: Duration = Duration::from_secs(10);
 const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
-const MAX_POST_TURN_REMOTE_COMPACTION_RETRIES: u64 = 2;
+const MAX_COMPACTION_RETRIES: u64 = 10;
+const INITIAL_COMPACTION_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_COMPACTION_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ResponsesStreamRequest {
@@ -115,6 +117,17 @@ pub(crate) async fn handle_response_stream_error(
     request: ResponsesStreamRequest,
 ) -> Result<(), CodexErr> {
     let turn_context = &step_context.turn;
+    if !matches!(request, ResponsesStreamRequest::Sampling) {
+        return handle_compaction_error(
+            retry_state,
+            err,
+            client_session,
+            sess,
+            step_context,
+            request,
+        )
+        .await;
+    }
     if matches!(request, ResponsesStreamRequest::Sampling)
         && matches!(err.details(), CodexErrorDetails::ContentFilter)
     {
@@ -131,27 +144,17 @@ pub(crate) async fn handle_response_stream_error(
         )
         .await;
     }
-    let (operation, phase) = match request {
-        ResponsesStreamRequest::Sampling => (RetryOperation::Sampling, None),
-        ResponsesStreamRequest::LocalCompaction(phase) => {
-            (RetryOperation::LocalCompaction, Some(phase))
-        }
-        ResponsesStreamRequest::RemoteCompactionV2(phase) => {
-            (RetryOperation::RemoteCompactionV2, Some(phase))
-        }
-    };
+    let operation = RetryOperation::Sampling;
     let retry_count = retry_state.retries.saturating_add(1);
     let Some(delay) = err.retry_delay(retry_count) else {
         return Err(err);
     };
     let retry_after = err.retry_after();
 
-    let post_turn = matches!(phase, Some(CompactionPhase::PostTurn));
     if turn_context
         .config
         .features
         .enabled(Feature::UnboundedConnectionRetries)
-        && !post_turn
         && matches!(err.details(), CodexErrorDetails::ConnectionFailed(_))
         && !turn_context.session_source.is_internal()
         && !turn_context.provider.info().is_amazon_bedrock()
@@ -174,10 +177,7 @@ pub(crate) async fn handle_response_stream_error(
         return Ok(());
     }
 
-    let mut max_retries = turn_context.provider.info().stream_max_retries();
-    if post_turn && matches!(request, ResponsesStreamRequest::RemoteCompactionV2(_)) {
-        max_retries = max_retries.min(MAX_POST_TURN_REMOTE_COMPACTION_RETRIES);
-    }
+    let max_retries = turn_context.provider.info().stream_max_retries();
     let requires_http_fallback = err.requires_http_fallback();
     let switched = (requires_http_fallback || retry_state.retries >= max_retries)
         && client_session.try_switch_fallback_transport(&turn_context.session_telemetry, &err);
@@ -244,6 +244,96 @@ pub(crate) async fn handle_response_stream_error(
             retry_at: retry_after.map(RetryAfter::deadline),
         });
     Err(err)
+}
+
+fn compaction_retry_delay(retry_count: u64) -> Duration {
+    INITIAL_COMPACTION_RETRY_DELAY
+        .saturating_mul(1 << retry_count.saturating_sub(1).min(5))
+        .min(MAX_COMPACTION_RETRY_DELAY)
+}
+
+async fn handle_compaction_error(
+    retry_state: &mut ResponsesStreamRetryState,
+    err: CodexErr,
+    client_session: &mut ModelClientSession,
+    sess: &Session,
+    step_context: &StepContext,
+    request: ResponsesStreamRequest,
+) -> Result<(), CodexErr> {
+    // Explicit stops, accounting failures and local spending controls remain authoritative.
+    // Provider failures, including HTTP 400 and empty summaries, use the same retry budget.
+    if matches!(
+        err.details(),
+        CodexErrorDetails::TurnAborted
+            | CodexErrorDetails::Interrupted
+            | CodexErrorDetails::SessionBudgetExceeded
+            | CodexErrorDetails::InferenceHookDenied { .. }
+            | CodexErrorDetails::UsageAccountingFailed(_)
+            | CodexErrorDetails::UsageNotIncluded
+            | CodexErrorDetails::APISpendLimitExceeded(_)
+            | CodexErrorDetails::GatewaySpendLimitExceeded { .. }
+    ) {
+        return Err(err);
+    }
+    let turn_context = &step_context.turn;
+    if retry_state.retries >= MAX_COMPACTION_RETRIES {
+        sess.services
+            .thread_extension_data
+            .insert(ExhaustedResponseRetry {
+                turn_id: turn_context.sub_id.clone(),
+                retry_at: err.retry_after().map(RetryAfter::deadline),
+            });
+        sess.send_event(
+            turn_context,
+            EventMsg::Warning(WarningEvent {
+                message: format!(
+                    "Context compaction failed after {MAX_COMPACTION_RETRIES} retries (11 attempts)."
+                ),
+            }),
+        )
+        .await;
+        return Err(err);
+    }
+
+    retry_state.retries += 1;
+    let retry_count = retry_state.retries;
+    let now = Instant::now();
+    let retry_at = (now + compaction_retry_delay(retry_count))
+        .max(err.retry_after().map(RetryAfter::deadline).unwrap_or(now));
+    let delay = retry_at.saturating_duration_since(now);
+    log_retry(
+        request,
+        turn_context,
+        &err,
+        retry_count,
+        MAX_COMPACTION_RETRIES,
+        delay,
+    );
+    // A transport switch consumes a retry too, so it cannot reset the compaction budget.
+    if err.requires_http_fallback()
+        || retry_count > turn_context.provider.info().stream_max_retries()
+    {
+        client_session.try_switch_fallback_transport(&turn_context.session_telemetry, &err);
+    }
+    client_session.discard_websocket_continuation("compaction_retry");
+    let operation = match request {
+        ResponsesStreamRequest::LocalCompaction(_) => RetryOperation::LocalCompaction,
+        ResponsesStreamRequest::RemoteCompactionV2(_) => RetryOperation::RemoteCompactionV2,
+        ResponsesStreamRequest::Sampling => unreachable!("sampling uses its own retry policy"),
+    };
+    codex_client::record_retry!(retry_count, delay, operation);
+    sess.notify_stream_error(
+        turn_context,
+        format!(
+            "Context compaction failed. Retrying {retry_count}/{MAX_COMPACTION_RETRIES} in {:.1}s.",
+            delay.as_secs_f64()
+        ),
+        err,
+    )
+    .await;
+    // Callers cancel this future with the owning turn, including while it is sleeping.
+    tokio::time::sleep_until(retry_at).await;
+    Ok(())
 }
 
 fn should_report_first_websocket_retry(err: &CodexErr, delay: Duration) -> bool {
