@@ -31,7 +31,11 @@ jobs:
         working-directory: codex-rs
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libcap-dev libasound2-dev libssl-dev pkg-config protobuf-compiler bubblewrap tmux
+          sudo apt-get install -y libcap-dev libasound2-dev libssl-dev pkg-config protobuf-compiler bubblewrap tmux lld
+          # The Core test executable is large. Keep GCC's linker memory bounded with lld.
+          mkdir -p "$RUNNER_TEMP/plus-linker"
+          ln -s "$(command -v ld.lld)" "$RUNNER_TEMP/plus-linker/ld"
+          echo "COMPILER_PATH=$RUNNER_TEMP/plus-linker" >> "$GITHUB_ENV"
           rustup show active-toolchain
           # Release tags bump the workspace version while keeping 0.0.0 in Cargo.lock.
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
