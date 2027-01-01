@@ -499,6 +499,18 @@ stream_max_retries = 0
         self.assertEqual(self.models(), [MAIN, COMPACTOR, COMPACTOR, COMPACTOR, MAIN], self.log)
         self.check_workspace(1)
 
+    def test_post_turn_compaction_retries_empty_summary(self):
+        self.server.first_input_tokens = 140_000
+        self.configure([ANSWER, " ", SUMMARY], extra="""
+model_auto_compact_token_limit = 100000
+model_post_turn_compact_threshold_percent = 50
+""")
+        self.start_tui()
+        self.wait_screen("Context compacted")
+        self.assertEqual(self.models(), [MAIN, COMPACTOR, COMPACTOR], self.log)
+        self.assertFalse(self.server.replies)
+        self.check_workspace(1)
+
     def test_compaction_retry_budget_resets_for_next_recovery(self):
         self.configure([400, 400, SUMMARY, Progress("step-one"),
                         400, 400, "summary-next", ANSWER])
