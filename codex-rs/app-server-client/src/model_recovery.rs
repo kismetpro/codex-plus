@@ -23,6 +23,10 @@ pub enum Recovery {
         turn: String,
         installed: bool,
     },
+    AwaitingManualCompact,
+    ManualCompacting {
+        turn: String,
+    },
     /// The next live turn is the automatic prompt submitted after a recovery fork.
     AwaitingContinue,
 }
@@ -96,7 +100,13 @@ fn progress_turn(event: &ServerNotification) -> Option<(&str, &str)> {
 
 impl Recovery {
     pub fn compacting(&self) -> bool {
-        matches!(self, Self::AwaitingCompact | Self::Compacting { .. })
+        matches!(
+            self,
+            Self::AwaitingCompact
+                | Self::Compacting { .. }
+                | Self::AwaitingManualCompact
+                | Self::ManualCompacting { .. }
+        )
     }
 
     /// Call only for live notifications, never a restored thread snapshot.
@@ -155,7 +165,12 @@ impl Recovery {
                         turn: id.clone(),
                         installed: false,
                     },
-                    Self::Compacting { turn, .. } | Self::Sampling { turn, .. } if turn == id => {
+                    Self::AwaitingManualCompact => Self::ManualCompacting { turn: id.clone() },
+                    Self::Compacting { turn, .. }
+                    | Self::ManualCompacting { turn }
+                    | Self::Sampling { turn, .. }
+                        if turn == id =>
+                    {
                         return None;
                     }
                     Self::AwaitingContinue => Self::Sampling {
@@ -186,6 +201,9 @@ impl Recovery {
             ServerNotification::TurnCompleted(n) if n.thread_id == thread => {
                 let done = &n.turn;
                 match self {
+                    Self::ManualCompacting { turn } if *turn == done.id => {
+                        *self = Self::Idle;
+                    }
                     Self::Sampling {
                         turn,
                         automatic,
@@ -277,6 +295,26 @@ mod tests {
             "params": {"threadId": "thread", "turnId": "turn", "item": payload, "completedAtMs": 1}
         }))
         .expect("item completion notification")
+    }
+
+    #[test]
+    fn manual_compaction_never_forks_or_starts_another_recovery() {
+        for status in ["completed", "failed", "interrupted"] {
+            let mut failures = 0;
+            let mut recovery = Recovery::AwaitingManualCompact;
+            recovery.observe("thread", &started(), &mut failures);
+            recovery.observe("thread", &started(), &mut failures);
+            assert_eq!(
+                recovery.observe("thread", &completed(status, None), &mut failures),
+                None
+            );
+            assert!(matches!(recovery, Recovery::Idle));
+            recovery.observe("thread", &started(), &mut failures);
+            assert_eq!(
+                recovery.observe("thread", &completed("failed", None), &mut failures),
+                Some(Action::Compact)
+            );
+        }
     }
 
     #[test]

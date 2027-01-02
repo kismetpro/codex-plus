@@ -433,6 +433,12 @@ impl ChatWidget {
                     self.add_error_message(PARENT_OWNED_INPUT_MESSAGE.to_string());
                     return;
                 }
+                // Manual compaction has its own retries and must not start
+                // the failed-turn recovery cycle or fork after success.
+                if !self.model_recovery.compacting() {
+                    self.model_recovery =
+                        codex_app_server_client::model_recovery::Recovery::AwaitingManualCompact;
+                }
                 self.clear_token_usage();
                 if !self.bottom_pane.is_task_running() {
                     self.bottom_pane.set_task_running(/*running*/ true);
