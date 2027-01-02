@@ -282,6 +282,7 @@ stream_max_retries = 0
         time.sleep(1)
         pending.release.set()
         time.sleep(1)
+        self.log = self.tmux("capture-pane", "-p", "-S", "-100")
         self.assertEqual(self.models(), [MAIN], self.log)
         self.assertEqual(self.server.replies, ["must-not-be-sent"])
         self.check_workspace(1)
