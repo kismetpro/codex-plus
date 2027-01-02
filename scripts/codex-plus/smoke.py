@@ -21,10 +21,32 @@ LIMIT_MESSAGE = (
     "GPT New: 当前会话已达 100 轮上限，请新开会话继续。上限按历史助手轮数计算，工具调用也可能增加轮数。"
     "本次请求不计分，已有记录仍按会话质量判定。 (HTTP 400, invalid_request_error)"
 )
+API_LIMIT_MESSAGE = (
+    "GPT New: GPT 本会话累计 API 调用次数已达 100 次上限。多子代理并发、工具调用或重试都会分别计次，"
+    "不同于助手回复轮数。跨日不清零。请新开会话继续，已有合格记录不受影响。"
+    " (HTTP 400, invalid_request_error) (busy: you can retry your request)"
+)
 
 
 class Progress(str):
     """A successful model response that asks for another step in the same turn."""
+
+
+class StreamFailure:
+    """A terminal error delivered over an HTTP 200 event stream."""
+
+    def __init__(self, code="invalid_prompt", message=API_LIMIT_MESSAGE, event="response.failed"):
+        self.code = code
+        self.message = message
+        self.event = event
+
+
+class PendingResponse:
+    """Hold a model request open until a manual interruption has been sent."""
+
+    def __init__(self):
+        self.entered = threading.Event()
+        self.release = threading.Event()
 
 
 class Responses(BaseHTTPRequestHandler):
@@ -43,6 +65,10 @@ class Responses(BaseHTTPRequestHandler):
             self.server.requests.append(req)
             seq = len(self.server.requests)
             result = self.server.replies.pop(0) if self.server.replies else 409
+        if isinstance(result, PendingResponse):
+            result.entered.set()
+            result.release.wait(timeout=30)
+            result = ANSWER
         status = result if isinstance(result, int) else 200
         if status != 200:
             mime = "application/json"
@@ -50,6 +76,15 @@ class Responses(BaseHTTPRequestHandler):
             body = json.dumps({"error": {"code": self.server.error_code, "message": message,
                                          "type": "invalid_request_error"}},
                               ensure_ascii=self.server.escape_unicode)
+        elif isinstance(result, StreamFailure):
+            mime = "text/event-stream"
+            error = {"code": result.code, "message": result.message, "type": "invalid_request_error"}
+            event = {"type": result.event}
+            if result.event == "error":
+                event["error"] = error
+            else:
+                event["response"] = {"id": f"resp_{seq}", "status": "failed", "error": error}
+            body = f"event: {result.event}\ndata: {json.dumps(event)}\n\n"
         else:
             mime = "text/event-stream"
             rid = f"resp_{seq}"
@@ -76,7 +111,10 @@ class Responses(BaseHTTPRequestHandler):
         if status != 200 and self.server.retry_after is not None:
             self.send_header("Retry-After", str(self.server.retry_after))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 class Smoke(unittest.TestCase):
@@ -201,6 +239,52 @@ stream_max_retries = 0
         self.check_recovery()
         self.check_workspace()
         self.assertFalse((self.plus / "app-server-daemon").exists())
+
+    def stream_failure_recovery(self, interactive=False, event="response.failed"):
+        self.configure([StreamFailure(event=event), SUMMARY, ANSWER])
+        if interactive:
+            self.start_tui()
+            self.wait_screen(ANSWER)
+        else:
+            self.run_exec(True)
+        self.check_recovery()
+        self.check_workspace()
+
+    def test_streamed_invalid_prompt_recovery(self):
+        self.stream_failure_recovery()
+
+    def test_interactive_streamed_invalid_prompt_recovery(self):
+        self.stream_failure_recovery(interactive=True)
+
+    def test_streamed_error_event_recovery(self):
+        self.stream_failure_recovery(event="error")
+
+    def test_interactive_streamed_error_event_recovery(self):
+        self.stream_failure_recovery(interactive=True, event="error")
+
+    def test_mixed_failures_recover_repeatedly(self):
+        self.configure([403, "summary-forbidden", Progress("step-one"),
+                        StreamFailure(), "summary-stream", Progress("step-two"),
+                        500, "summary-server", ANSWER])
+        self.run_exec(True)
+        self.assertEqual(self.models(), [MAIN, COMPACTOR, MAIN] * 3, self.log)
+        self.assertEqual(len(set(self.ids)), 4, self.log)
+        self.assertEqual(self.server.requests[-1]["input"][-1]["content"][-1]["text"], "continue")
+        self.check_workspace(4)
+
+    def test_interactive_manual_stop_during_request(self):
+        pending = PendingResponse()
+        self.addCleanup(pending.release.set)
+        self.configure([pending, "must-not-be-sent"])
+        self.start_tui()
+        self.assertTrue(pending.entered.wait(timeout=30), self.models())
+        self.tmux("send-keys", "Escape")
+        time.sleep(1)
+        pending.release.set()
+        time.sleep(1)
+        self.assertEqual(self.models(), [MAIN], self.log)
+        self.assertEqual(self.server.replies, ["must-not-be-sent"])
+        self.check_workspace(1)
 
     def repeated_limits(self, interactive):
         # There is no user input after the initial prompt. Every fork must use
@@ -538,14 +622,42 @@ model_post_turn_compact_threshold_percent = 50
         self.assertEqual(self.models(), [MAIN], self.log)
 
     def test_unrelated_error(self):
-        self.configure([403])
+        self.configure([403, SUMMARY, ANSWER])
+        self.run_exec(True)
+        self.check_recovery()
+        self.check_workspace()
+
+    def test_server_error(self):
+        self.configure([500, SUMMARY, ANSWER])
+        self.run_exec(True)
+        self.check_recovery()
+        self.check_workspace()
+
+    def test_rate_limit_error(self):
+        self.configure([429, SUMMARY, ANSWER])
+        self.run_exec(True)
+        self.check_recovery()
+        self.check_workspace()
+
+    def test_disabled_streamed_error(self):
+        self.configure([StreamFailure(), "must-not-be-sent"], extra="auto_recover_400 = false")
         self.run_exec(False)
         self.assertEqual(self.models(), [MAIN], self.log)
+        self.assertEqual(self.server.replies, ["must-not-be-sent"])
 
     def test_success(self):
         self.configure([ANSWER])
         self.run_exec(True)
         self.assertEqual(self.models(), [MAIN], self.log)
+
+    def test_interactive_success_stays_stopped(self):
+        self.configure([ANSWER, "must-not-be-sent"])
+        self.start_tui()
+        self.wait_screen(ANSWER)
+        time.sleep(1)
+        self.assertEqual(self.models(), [MAIN], self.log)
+        self.assertEqual(self.server.replies, ["must-not-be-sent"])
+        self.check_workspace(1)
 
 
 if __name__ == "__main__":

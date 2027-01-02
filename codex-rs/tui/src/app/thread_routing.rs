@@ -2357,7 +2357,7 @@ impl App {
         match action {
             RecoveryAction::Compact => {
                 self.chat_widget.add_info_message(
-                    "Model request returned HTTP 400. Compacting before forking in this workspace."
+                    "Turn failed. Compacting before forking in this workspace."
                         .into(),
                     None,
                 );
@@ -2377,7 +2377,7 @@ impl App {
                 None,
             ),
             RecoveryAction::LimitReached => self.chat_widget.add_info_message(
-                codex_app_server_client::model_recovery::IMMEDIATE_400_LIMIT_MESSAGE.into(),
+                codex_app_server_client::model_recovery::IMMEDIATE_FAILURE_LIMIT_MESSAGE.into(),
                 None,
             ),
         }

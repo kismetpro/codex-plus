@@ -1,8 +1,10 @@
 # Codex Plus only. Set this to a model ID available on your current provider.
 # compact_model = "gpt-5-mini"
 
-# On any model HTTP 400, compact → fork in this workspace → send English continue.
-# Stop after 10 consecutive automatic continue turns fail immediately with HTTP 400.
+# On a failed turn, compact → fork in this workspace → send English continue.
+# Successful turns and manual interruptions remain stopped.
+# Stop after 10 consecutive automatic continue turns fail without model progress.
 # Model output or a tool call resets the consecutive-failure count.
+# The configuration key is retained for compatibility.
 auto_recover_400 = true
 check_for_update_on_startup = false

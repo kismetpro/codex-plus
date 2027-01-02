@@ -30,9 +30,8 @@ use codex_app_server_client::InProcessAppServerClient;
 use codex_app_server_client::InProcessClientStartArgs;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_client::model_recovery::Action as RecoveryAction;
-use codex_app_server_client::model_recovery::IMMEDIATE_400_LIMIT_MESSAGE;
+use codex_app_server_client::model_recovery::IMMEDIATE_FAILURE_LIMIT_MESSAGE;
 use codex_app_server_client::model_recovery::Recovery;
-use codex_app_server_client::model_recovery::model_http_400;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigWarningNotification;
 use codex_app_server_protocol::GetAuthStatusParams;
@@ -1813,7 +1812,6 @@ async fn finish_turn(
                     ) {
                         if let ServerNotification::Error(n) = &notification
                             && !n.will_retry
-                            && model_http_400(&n.error)
                             && !plan.state.compacting()
                         {
                             // Wait for the authoritative turn completion before acting.
@@ -1826,7 +1824,7 @@ async fn finish_turn(
                         ) {
                             Some(RecoveryAction::Compact) if !error_seen => {
                                 event_processor.process_warning(
-                                    "Model request returned HTTP 400. Compacting before forking in this workspace.".into(),
+                                    "Turn failed. Compacting before forking in this workspace.".into(),
                                 );
                                 let _: ThreadCompactStartResponse = send_request_with_response(
                                     &client,
@@ -1898,7 +1896,7 @@ async fn finish_turn(
                             }
                             Some(RecoveryAction::LimitReached) => {
                                 error_seen = true;
-                                event_processor.process_warning(IMMEDIATE_400_LIMIT_MESSAGE.into());
+                                event_processor.process_warning(IMMEDIATE_FAILURE_LIMIT_MESSAGE.into());
                             }
                             _ => {}
                         }

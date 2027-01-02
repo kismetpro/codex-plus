@@ -8518,7 +8518,7 @@
       "description": "Machine-local realtime audio device preferences used by realtime voice."
     },
     "auto_recover_400": {
-      "description": "Compact, fork and continue on any model HTTP 400. Stop after 10 consecutive automatic continuations fail immediately. Defaults to true.",
+      "description": "Compact, fork and continue on failed turns. Successful and interrupted turns stay stopped. Stop after 10 consecutive automatic continuations fail without model progress. Defaults to true. The configuration key is retained for compatibility.",
       "type": "boolean"
     },
     "auto_review": {

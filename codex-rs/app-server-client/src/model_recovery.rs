@@ -1,14 +1,12 @@
 //! Coordinates live CLI events. Only a successful, installed summary may be forked.
 //! Each UI widget owns its pending actions. The caller retains the failure count across forks.
-use codex_app_server_protocol::CodexErrorInfo;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadItemPayload;
-use codex_app_server_protocol::TurnError;
 use codex_app_server_protocol::TurnStatus;
 use codex_protocol::models::ResponseItem;
 
-pub const MAX_IMMEDIATE_400_FAILURES: usize = 10;
-pub const IMMEDIATE_400_LIMIT_MESSAGE: &str = "Automatic recovery stopped after 10 consecutive automatic continue turns immediately returned HTTP 400. No further compaction or fork was started.";
+pub const MAX_IMMEDIATE_FAILURES: usize = 10;
+pub const IMMEDIATE_FAILURE_LIMIT_MESSAGE: &str = "Automatic recovery stopped after 10 consecutive automatic continue turns failed without model progress. No further compaction or fork was started.";
 
 #[derive(Debug, Default)]
 pub enum Recovery {
@@ -35,15 +33,6 @@ pub enum Action {
     Fork { compact_turn: String },
     Stopped,
     LimitReached,
-}
-
-pub fn model_http_400(error: &TurnError) -> bool {
-    matches!(
-        error.codex_error_info,
-        Some(CodexErrorInfo::ResponseStreamConnectionFailed {
-            http_status_code: Some(400)
-        })
-    )
 }
 
 fn model_item(item: &ThreadItemPayload) -> bool {
@@ -203,12 +192,13 @@ impl Recovery {
                         progressed,
                         ..
                     } if *turn == done.id => {
-                        if done.status == TurnStatus::Failed
-                            && done.error.as_ref().is_some_and(model_http_400)
-                        {
+                        // Failed turns include statusless streaming errors and
+                        // failures without an error payload. Successful turns
+                        // and explicit interruptions must remain stopped.
+                        if done.status == TurnStatus::Failed {
                             if *automatic && !*progressed {
                                 *immediate_failures = immediate_failures.saturating_add(1);
-                                if *immediate_failures >= MAX_IMMEDIATE_400_FAILURES {
+                                if *immediate_failures >= MAX_IMMEDIATE_FAILURES {
                                     *self = Self::Idle;
                                     return Some(Action::LimitReached);
                                 }
@@ -259,14 +249,23 @@ mod tests {
     }
 
     fn completed(status: &str, http_status: Option<u16>) -> ServerNotification {
+        completed_with_error(
+            status,
+            http_status.map(|status| {
+                json!({
+                    "message": "arbitrary provider message",
+                    "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": status}}
+                })
+            }),
+        )
+    }
+
+    fn completed_with_error(status: &str, error: Option<serde_json::Value>) -> ServerNotification {
         serde_json::from_value(json!({
             "method": "turn/completed",
             "params": {"threadId": "thread", "turn": {
                 "id": "turn", "items": [], "status": status,
-                "error": http_status.map(|status| json!({
-                    "message": "arbitrary provider message",
-                    "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": status}}
-                }))
+                "error": error
             }}
         }))
         .expect("turn completion notification")
@@ -278,6 +277,61 @@ mod tests {
             "params": {"threadId": "thread", "turnId": "turn", "item": payload, "completedAtMs": 1}
         }))
         .expect("item completion notification")
+    }
+
+    #[test]
+    fn every_failed_turn_recovers_regardless_of_error_classification() {
+        for error in [
+            None,
+            Some(json!({"message": "unclassified failure"})),
+            Some(json!({
+                "message": "GPT 本会话累计 API 调用次数已达 100 次上限。 (HTTP 400, invalid_request_error)",
+                "codexErrorInfo": "invalidPrompt"
+            })),
+            Some(json!({"message": "stream ended", "codexErrorInfo": "other"})),
+            Some(json!({
+                "message": "service unavailable",
+                "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": 503}}
+            })),
+        ] {
+            let mut failures = 0;
+            let mut recovery = Recovery::Idle;
+            recovery.observe("thread", &started(), &mut failures);
+            assert_eq!(
+                recovery.observe(
+                    "thread",
+                    &completed_with_error("failed", error),
+                    &mut failures,
+                ),
+                Some(Action::Compact)
+            );
+            assert_eq!(failures, 0);
+        }
+    }
+
+    #[test]
+    fn mixed_immediate_failures_share_one_limit() {
+        let mut failures = 0;
+        for attempt in 1..=MAX_IMMEDIATE_FAILURES {
+            let mut recovery = Recovery::AwaitingContinue;
+            recovery.observe("thread", &started(), &mut failures);
+            let error = (attempt % 2 == 0).then(|| {
+                json!({"message": "SSE failure", "codexErrorInfo": "invalidPrompt"})
+            });
+            assert_eq!(
+                recovery.observe(
+                    "thread",
+                    &completed_with_error("failed", error),
+                    &mut failures,
+                ),
+                Some(if attempt == MAX_IMMEDIATE_FAILURES {
+                    Action::LimitReached
+                } else {
+                    Action::Compact
+                })
+            );
+            assert_eq!(failures, attempt);
+        }
     }
 
     #[test]
@@ -455,13 +509,24 @@ mod tests {
             );
             assert_eq!(failures, 9);
         }
-        let mut recovery = Recovery::AwaitingCompact;
-        let mut failures = 9;
-        recovery.observe("thread", &started(), &mut failures);
-        assert_eq!(
-            recovery.observe("thread", &completed("failed", Some(400)), &mut failures),
-            Some(Action::Stopped)
-        );
+        for status in ["failed", "interrupted"] {
+            let mut recovery = Recovery::AwaitingCompact;
+            let mut failures = 9;
+            recovery.observe("thread", &started(), &mut failures);
+            recovery.observe(
+                "thread",
+                &item(json!({"type": "contextCompaction", "id": "compact"})),
+                &mut failures,
+            );
+            assert_eq!(
+                recovery.observe("thread", &completed(status, Some(400)), &mut failures),
+                Some(Action::Stopped)
+            );
+            assert_eq!(
+                recovery.observe("thread", &completed(status, Some(400)), &mut failures),
+                None
+            );
+        }
     }
 
     #[test]
@@ -476,8 +541,8 @@ mod tests {
         );
         for (status, code) in [
             ("completed", None),
-            ("failed", Some(403)),
             ("interrupted", None),
+            ("interrupted", Some(400)),
         ] {
             let mut recovery = Recovery::AwaitingContinue;
             failures = 9;

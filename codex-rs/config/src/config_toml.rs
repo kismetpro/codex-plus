@@ -288,7 +288,7 @@ pub struct ConfigToml {
     /// Model on the current provider for context summaries. Empty uses the upstream selection.
     pub compact_model: Option<String>,
 
-    /// Compact, fork and continue on any model HTTP 400. Stop after 10 consecutive automatic continuations fail immediately. Defaults to true.
+    /// Compact, fork and continue on failed turns. Successful and interrupted turns stay stopped. Stop after 10 consecutive automatic continuations fail without model progress. Defaults to true. The configuration key is retained for compatibility.
     pub auto_recover_400: Option<bool>,
 
     /// Compact prompt used for history compaction.

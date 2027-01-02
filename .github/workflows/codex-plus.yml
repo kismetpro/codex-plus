@@ -57,7 +57,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/codex-plus/build-linux.sh
-      - name: Test HTTP 400 classification, recovery state and compaction retries
+      - name: Test error classification, failed turn recovery and compaction retries
         working-directory: codex-rs
         run: |
           cargo test --locked --profile "$PROFILE" -p codex-api --lib api_bridge::tests
